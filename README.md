@@ -357,17 +357,17 @@ MAX_RESTARTS=30 MODELS=elf-xsum-shared DATASETS=multidoc STAGE=select \
 #    replaces the script's, so the V100 nodes are listed again):
 MAX_RESTARTS=5 MODELS=elf-xsum-shared DATASETS=multidoc STAGE=select \
   sbatch -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0-1 \
-    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03 slurm/run.sbatch
+    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 
 #    whole-vocabulary probes (--objective vocab; results/<run>_multidoc_vocab/), after the
 #    extraction: the 7 per-point runs (0=t=0, 1-5=t=0.1..0.9, 6=decoder) ...
 OBJECTIVE=vocab MODELS=elf-xsum-inference DATASETS=multidoc STAGE=select \
   sbatch -p prioritized --time=6-00:00:00 --array=0-6 \
-    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03 slurm/run.sbatch
+    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 #    ... and the time-independent shared run (2 GPUs, as above):
 OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-b-xsum_share-time DATASETS=multidoc STAGE=select \
   sbatch -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0 \
-    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03 slurm/run.sbatch
+    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 
 # 3. monitor
 squeue --me

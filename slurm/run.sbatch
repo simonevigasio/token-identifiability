@@ -32,19 +32,19 @@
 #       prioritized partition need far fewer restarts (command-line options override #SBATCH):
 #     MAX_RESTARTS=5 MODELS=elf-xsum-shared DATASETS=multidoc STAGE=select \
 #       sbatch -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0-1 \
-#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03 slurm/run.sbatch
+#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 #   Whole-vocabulary probes (tokid.selection --objective vocab: early stopping, halving and CV
 #   selection on the vocabulary-wide top-1, contrastive loss over every embedding row; the
 #   selected probes' weights are saved in results/<run>_multidoc_vocab/probes/). About 1.5-2x
 #   the cost of the same-prompt runs. Per-point (dedicated) probes, one job per point:
 #     OBJECTIVE=vocab MODELS=elf-xsum-inference DATASETS=multidoc STAGE=select \
 #       sbatch -p prioritized --time=6-00:00:00 --array=0-6 \
-#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03 slurm/run.sbatch
+#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 #       0=t=0, 1-5=t=0.1..0.9, 6=decoder
 #   and the time-independent shared probes (one probe per layer for all 7 points):
 #     OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-b-xsum_share-time DATASETS=multidoc STAGE=select \
 #       sbatch -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0 \
-#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03 slurm/run.sbatch
+#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 #
 # AI-LAB allows at most 12 h per job. Shortly before the limit, the job requeues itself
 # (up to MAX_RESTARTS times). The experiments resume from their .partial checkpoints and
