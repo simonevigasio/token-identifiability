@@ -48,6 +48,14 @@ ELF_WEIGHTS = {
                  filename="checkpoint_39800", max_length=1088, max_input_length=1024, conditional=True,
                  trajectory=True),
 }
+# Control: the XSum architecture with *untrained* weights, drawn by ELF's own initializers
+# (upstream modules/layers.py: xavier-uniform kernels, zero biases, N(0, 0.02) prefix tokens and
+# time embedders, RMSNorm gains 1, zero-initialized output head), as at step 0 of training.
+# Same T5-small encoder (pretrained: it defines the input latent and the target token
+# embeddings), same prompts, noise and sampler as "xsum". The checkpoint is only read to
+# check that the random model has exactly its parameter names and shapes.
+ELF_WEIGHTS["xsum-random"] = {**ELF_WEIGHTS["xsum"], "random_init": True}
+RANDOM_INIT_SEED = 0
 # Flow times at which the trajectory extractor can read states. They are always inserted
 # into the sampling schedule, so every variant follows the very same trajectory.
 PROBE_TIMES = (0.1, 0.3, 0.5, 0.7, 0.9)
@@ -484,12 +492,22 @@ def load_elf(source=DEFAULT_ELF_SOURCE, observation=ELFObservation(), cache_dir=
                                      local_files_only=local_files_only)
     payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
     key = "ema_params1" if payload.get("ema_params1") is not None else "params"
-    # Architecture of train_owt_ELF-B.yml / train_de-en_ELF-B.yml (identical except max_length)
-    elf = module.ELF_B(text_encoder_dim=512, max_length=spec["max_length"], bottleneck_dim=128, num_time_tokens=4,
-                       num_self_cond_cfg_tokens=4, num_model_mode_tokens=4,
-                       vocab_size=payload[key]["unembed_bias"].numel())
-    elf.load_state_dict(payload[key], strict=True)
-    step = payload.get("step")
+    random_init = bool(spec.get("random_init"))
+    # Architecture of train_owt_ELF-B.yml / train_de-en_ELF-B.yml (identical except max_length).
+    # Random init: seeded, without touching the global random state.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(RANDOM_INIT_SEED)
+        elf = module.ELF_B(text_encoder_dim=512, max_length=spec["max_length"], bottleneck_dim=128, num_time_tokens=4,
+                           num_self_cond_cfg_tokens=4, num_model_mode_tokens=4,
+                           vocab_size=payload[key]["unembed_bias"].numel())
+    if random_init:
+        mine = {k: tuple(v.shape) for k, v in elf.state_dict().items()}
+        theirs = {k: tuple(v.shape) for k, v in payload[key].items()}
+        if mine != theirs:
+            raise ValueError("the randomly initialized ELF-B does not match the checkpoint's parameters")
+    else:
+        elf.load_state_dict(payload[key], strict=True)
+    step = 0 if random_init else payload.get("step")
     del payload
     encoder = encoder.to(device=device, dtype=torch.float32)
     elf = elf.to(device=device, dtype=torch.float32)
@@ -500,7 +518,11 @@ def load_elf(source=DEFAULT_ELF_SOURCE, observation=ELFObservation(), cache_dir=
         "checkpoint_step": int(step) if step is not None else None, "weights_key": key,
         "encoder": ELF_ENCODER, "encoder_revision": encoder.config._commit_hash,
         "num_layers": len(elf.blocks), "d_model": elf.hidden_size, "observation": asdict(observation),
+        "init": "random" if random_init else "trained",
     }
+    if random_init:
+        meta.update(weights_key=None, init_seed=RANDOM_INIT_SEED,
+                    init_note="upstream ELF initializers (untrained); checkpoint used only for the shapes")
     if spec.get("trajectory"):
         extractor = ELFTrajectoryExtractor(encoder, elf, observation, spec["max_length"], spec["max_input_length"],
                                            pad_id=tokenizer.eos_token_id)

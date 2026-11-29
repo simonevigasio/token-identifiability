@@ -17,6 +17,10 @@
 #   MODELS="t5-small elf-xsum-inference" bash scripts/run_all.sh multidoc
 #                             (summarization ELF-B, 17 sources, prompts of 64-512 tokens: model
 #                              selection of g_l with a locked test set, tokid.selection)
+#   MODELS=elf-b-xsum-random_t0 STAGE=extract bash scripts/run_all.sh multidoc, then
+#   MODELS=elf-b-xsum-random_share-time STAGE=select bash scripts/run_all.sh multidoc
+#                             (control: the same time-independent probes on an *untrained* ELF-B,
+#                              weights from ELF's own initializers; compared with the trained run)
 #   MODELS="elf-xsum-shared" bash scripts/run_all.sh multidoc
 #                             (probes shared across the 7 XSum trajectory points or the
 #                              layers: time- and layer-independent; needs the multidoc
@@ -68,11 +72,12 @@ case $OBJECTIVE in
 esac
 SEL_EXTRA="--objective $OBJECTIVE $SEL_EXTRA"
 
-run_shared() {  # elf-b-xsum_share-<time|layer|both>: one probe shared across points and/or layers
-  local model=$1 mode=${1##*_share-} res=results/${1}_multidoc${SFX} feats=() p
+run_shared() {  # elf-b-xsum[-random]_share-<time|layer|both>: one probe shared across points and/or layers
+  local model=$1 mode=${1##*_share-} head=${1%%_*} res=results/${1}_multidoc${SFX} feats=() p
   [ "$STAGE" = extract ] && return   # uses the per-point features; nothing to extract
   read -r -a points <<< "$ELF_XSUM_INFERENCE"   # in time order: t0 ... t0.9, decoder
   for p in "${points[@]}"; do
+    p=${head}_${p#elf-b-xsum_}                   # elf-b-xsum-random: the untrained model's points
     if [ ! -f "features/${p}_multidoc.pt" ]; then
       echo "missing features/${p}_multidoc.pt: run the multidoc extraction (STAGE=extract) first"; exit 1
     fi
@@ -88,15 +93,16 @@ run_shared() {  # elf-b-xsum_share-<time|layer|both>: one probe shared across po
     $PY -m tokid.selection --features "${feats[@]}" --share "$mode" --tag "$model" --device "$DEVICE" \
         --out "$res/selection.json" $SEL_EXTRA
   fi
-  # compares with results/elf-b-xsum_<point>_multidoc${SFX}/selection.json where those exist
+  # compares with results/<head>_<point>_multidoc${SFX}/selection.json where those exist, and an
+  # untrained-ELF-B run (elf-b-xsum-random_*) with the trained one, results/elf-b-xsum_share-<mode>_multidoc${SFX}
   $PY -m tokid.plots --results "$res" --out "figures/${model}_multidoc${SFX}"
 }
 
 run_multidoc() {  # model: extraction (all ELF points at once) and/or model selection
-  if [[ $1 == elf-b-xsum_share-* ]]; then run_shared "$1"; return; fi
+  if [[ $1 == elf-b-xsum*_share-* ]]; then run_shared "$1"; return; fi
   local model=$1 feats=features/${1}_multidoc.pt res=results/${1}_multidoc${SFX} done=features/${1}_multidoc.pt
   # The ELF extraction writes all 7 points and finishes with the decoder one.
-  [[ $model == elf-b-xsum* ]] && done=features/elf-b-xsum_decoder_multidoc.pt
+  [[ $model == elf-b-xsum* ]] && done=features/${model%%_*}_decoder_multidoc.pt
   if [ "$STAGE" = retest ]; then
     if [ ! -f "$res/selection.json" ]; then echo "missing $res/selection.json: nothing to re-test"; exit 1; fi
     $PY -m tokid.selection --features "$feats" --device "$DEVICE" --out "$res/selection.json" --retest $SEL_EXTRA
@@ -105,6 +111,8 @@ run_multidoc() {  # model: extraction (all ELF points at once) and/or model sele
   fi
   if [ "$STAGE" != select ] && [ ! -f "$done" ]; then
     case $model in
+      elf-b-xsum-random*) $PY -m tokid.extract --model elf --elf-weights xsum-random --dataset multidoc \
+                     --device "$DEVICE" ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} ;;
       elf-b-xsum*) $PY -m tokid.extract --model elf --elf-weights xsum --dataset multidoc --device "$DEVICE" \
                      ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} ;;
       t5-*)        $PY -m tokid.extract --model t5 --t5-name "google-t5/$model" --dataset multidoc \

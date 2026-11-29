@@ -15,6 +15,7 @@ Example:
     python -m tokid.extract --model elf --variant elf-b-de-en_t0.3_g2_scpred --dataset wmt14
     python -m tokid.extract --model elf --variant elf-b-xsum_t0.3 --dataset docmix
     python -m tokid.extract --model elf --elf-weights xsum --dataset multidoc   # all 7 points
+    python -m tokid.extract --model elf --elf-weights xsum-random --dataset multidoc   # untrained ELF-B
     python -m tokid.extract --model t5 --t5-name google-t5/t5-small --dataset multidoc
 """
 
@@ -40,9 +41,10 @@ def resolve_device(name: str) -> torch.device:
 
 ELF_DEFAULTS = {"elf_weights": "owt", "elf_t": 1.0, "elf_mode": "denoiser", "elf_cfg_scale": 1.0,
                 "elf_guidance": 1.0, "elf_self_cond": "zero"}
-ELF_HEADS = {"owt": "elf-b", "de-en": "elf-b-de-en", "xsum": "elf-b-xsum"}
+ELF_HEADS = {"owt": "elf-b", "de-en": "elf-b-de-en", "xsum": "elf-b-xsum", "xsum-random": "elf-b-xsum-random"}
 # Which datasets each checkpoint is run on.
-ELF_DATASETS = {"owt": set(DATASETS), "de-en": set(TRANSLATION), "xsum": {*DOCMIX, *MULTIDOC}}
+ELF_DATASETS = {"owt": set(DATASETS), "de-en": set(TRANSLATION), "xsum": {*DOCMIX, *MULTIDOC},
+                "xsum-random": {*DOCMIX, *MULTIDOC}}
 
 
 def model_tag(args) -> str:
@@ -208,8 +210,8 @@ def main_multidoc(args, p):
     if args.no_eos or args.max_examples or args.out is not None:
         p.error("multidoc: the prompts are fixed (tokid.data.MultiDocSpec); no --no-eos / --max-examples / --out")
     if args.model == "elf":
-        if args.elf_weights != "xsum":
-            p.error("multidoc is for --elf-weights xsum")
+        if not ELF_WEIGHTS[args.elf_weights].get("trajectory"):
+            p.error("multidoc is for --elf-weights xsum / xsum-random")
         if args.variant is not None or any(getattr(args, k) != v for k, v in ELF_DEFAULTS.items() if k != "elf_weights"):
             p.error("multidoc with ELF writes all trajectory points (t = 0, 0.1 ... 0.9, decoder) in one run; "
                     "no --variant / --elf-* options")
@@ -274,7 +276,8 @@ def main(argv=None):
     p.add_argument("--elf-weights", choices=sorted(ELF_WEIGHTS), default="owt",
                    help="owt: unconditional ELF-B (default). de-en: WMT14 German->English ELF-B; "
                         "probes the prompt rows, needs --dataset wmt14. xsum: XSum summarization ELF-B; "
-                        "prompt rows on the real sampling trajectory, needs --dataset docmix.")
+                        "prompt rows on the real sampling trajectory, needs --dataset docmix. "
+                        "xsum-random: the same with untrained (randomly initialized) ELF-B weights.")
     p.add_argument("--elf-t", type=float, default=1.0, help="Flow time; 1.0 = clean input (default).")
     p.add_argument("--elf-mode", choices=["denoiser", "decoder"], default="denoiser")
     p.add_argument("--elf-cfg-scale", type=float, default=1.0)

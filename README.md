@@ -297,6 +297,30 @@ token in the *same form* across those points or layers, not just *somewhere*. A 
   the Slurm jobs ask for 2 GPUs. With `--share none` and one features file, the code is the
   per-layer protocol, unchanged: `tests/test_selection.py` covers both.
 
+### Untrained ELF-B control (`--elf-weights xsum-random`)
+
+Do the shared probes find the token because ELF-B *learned* to keep it, or would any network
+with this architecture keep it? The control runs the same time-independent probes
+(`--share time`) on an **untrained** ELF-B:
+
+* **Weights:** the XSum architecture built with ELF's own initializers (upstream
+  `modules/layers.py`: xavier-uniform kernels, zero biases, N(0, 0.02) prefix tokens and time
+  embedders, RMSNorm gains 1, zero output head), i.e. the model at step 0 of training, seed 0
+  (`tokid.models.RANDOM_INIT_SEED`). The checkpoint is read only to check that every parameter
+  name and shape matches.
+* **Everything else is unchanged:** the pretrained T5-small encoder (it makes the input latent
+  and the target token embeddings), the same prompts, queries, noise, schedule and sampler
+  (CFG 2, self-conditioning), the same splits, search, selection, refit and test.
+* **Note:** the zero-initialized output head makes every x-prediction 0, so the generated rows
+  shrink from noise to 0 along the trajectory instead of forming a summary. The prompt rows
+  (the probed ones) are the clean prompt latent at every step, as with the trained model.
+* **Names:** features `features/elf-b-xsum-random_<point>_multidoc.pt`, run
+  `elf-b-xsum-random_share-time`, results `results/elf-b-xsum-random_share-time_multidoc[_vocab]/`.
+  The summary and the figure `random_vs_trained` compare every cell with the trained model's
+  run of the same objective (`results/elf-b-xsum_share-time_multidoc[_vocab]/`), when it exists.
+* **Cost:** one extraction (as for the trained model), then a share-time selection (same cost
+  as the trained one).
+
 Implementation notes:
 * The G layers of a model are trained together as G independent probes: parameters have a
   leading layer dimension, the loss is the sum of per-layer losses, and early stopping and
@@ -367,6 +391,13 @@ OBJECTIVE=vocab MODELS=elf-xsum-inference DATASETS=multidoc STAGE=select \
 #    ... and the time-independent shared run (2 GPUs, as above):
 OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-b-xsum_share-time DATASETS=multidoc STAGE=select \
   sbatch -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0 \
+    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
+
+#    untrained ELF-B control: extraction of all 7 points (1 GPU), then its time-independent
+#    shared probes (as above; drop OBJECTIVE=vocab for the paper's objective):
+jid=$(MODELS=elf-b-xsum-random_t0 DATASETS=multidoc STAGE=extract sbatch --parsable --array=0 slurm/run.sbatch)
+OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-b-xsum-random_share-time DATASETS=multidoc STAGE=select \
+  sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0 \
     --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 
 # 3. monitor

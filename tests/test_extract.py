@@ -25,6 +25,8 @@ def elf_args(**kw):
     ({"elf_weights": "de-en", "elf_t": 0.3, "elf_guidance": 2.0, "elf_self_cond": "pred"},
      "elf-b-de-en_t0.3_g2_scpred"),
     ({"elf_weights": "de-en", "elf_mode": "decoder"}, "elf-b-de-en_decoder"),
+    ({"elf_weights": "xsum-random", "elf_t": 0.3}, "elf-b-xsum-random_t0.3"),
+    ({"elf_weights": "xsum-random", "elf_mode": "decoder"}, "elf-b-xsum-random_decoder"),
 ])
 def test_tag_round_trip(kw, tag):
     assert model_tag(elf_args(**kw)) == tag

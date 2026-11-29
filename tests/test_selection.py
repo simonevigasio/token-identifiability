@@ -247,7 +247,8 @@ def test_extract_queries_resumes_when_killed_while_finalizing(tmp_path, monkeypa
 
 # ------------------------------------------------------------------ shared probes (--share)
 
-def write_variants(tmp_path, names=("t0", "t1"), scales=(1.0, 2.0), layers=3, n_docs=40, vocab=40):
+def write_variants(tmp_path, names=("t0", "t1"), scales=(1.0, 2.0), layers=3, n_docs=40, vocab=40, head="fake",
+                   meta_extra=None):
     """Feature files of the same prompts for several 'trajectory points' (layers + input)."""
     torch.manual_seed(0)
     embedding, proj = torch.randn(vocab, 16), torch.randn(16, 24)
@@ -257,9 +258,9 @@ def write_variants(tmp_path, names=("t0", "t1"), scales=(1.0, 2.0), layers=3, n_
         out = base(ids, index)["p"]
         return {n: {"tokens": out["tokens"], "hidden": [s * h for h in out["hidden"]]} for n, s in zip(names, scales)}
 
-    paths = {n: tmp_path / f"fake_{n}_multidoc.pt" for n in names}
-    meta = lambda label: {"model": "fake", "tag": f"fake_{label}", "dataset": "multidoc",  # noqa: E731
-                          "domain_names": ["a", "b", "c", "d"], "ood_domains": ["d"]}
+    paths = {n: tmp_path / f"{head}_{n}_multidoc.pt" for n in names}
+    meta = lambda label: {"model": "fake", "tag": f"{head}_{label}", "dataset": "multidoc",  # noqa: E731
+                          "domain_names": ["a", "b", "c", "d"], "ood_domains": ["d"], **(meta_extra or {})}
     extract_queries(run, list(names), fake_prompts(n_docs, vocab=vocab), paths, embedding, meta, log_every=7)
     return [paths[n] for n in names]
 
@@ -598,3 +599,32 @@ def test_vocab_share_time_compares_with_vocab_per_point_runs(tmp_path):
     text = (tmp_path / "fig1" / "summary.md").read_text()
     assert "Whole-vocabulary training vs the probes selected with the paper's objective" in text
     assert (tmp_path / "fig1" / "selection" / "selection_vocab.png").is_file()
+
+
+def test_random_weights_share_time_compares_with_trained_run(tmp_path):
+    """Untrained-model control (--elf-weights xsum-random): its shared run is compared with the
+    trained model's run of the same share mode and objective, not with the other objective."""
+    from tokid import plots
+
+    trained = write_variants(tmp_path)
+    rand = write_variants(tmp_path, scales=(3.0, 0.5), head="fake-random", meta_extra={"init": "random", "init_seed": 0})
+    root = tmp_path / "results"
+    selection.main(["--features", *map(str, trained), "--share", "time",
+                    "--out", str(root / "fake_share-time_multidoc" / "selection.json"), *TINY])
+    out = root / "fake-random_share-time_multidoc" / "selection.json"
+    selection.main(["--features", *map(str, rand), "--share", "time", "--out", str(out), *TINY])
+    r = json.loads(out.read_text())
+    assert r["meta"]["tag"] == "fake-random_share-time" and r["meta"]["init"] == "random"
+    t = json.loads((root / "fake_share-time_multidoc" / "selection.json").read_text())
+    assert r["splits"] == t["splits"]   # same documents as the trained run
+    plots.main(["--results", str(out.parent), "--out", str(tmp_path / "fig")])
+    assert (tmp_path / "fig" / "selection" / "random_vs_trained.png").is_file()
+    text = (tmp_path / "fig" / "summary.md").read_text()
+    assert "**untrained**" in text and "Random - trained ELF-B, in-distribution test, whole vocabulary, top-1" in text
+
+    vocab_out = root / "fake-random_share-time_multidoc_vocab" / "selection.json"
+    selection.main(["--features", *map(str, rand), "--share", "time", "--objective", "vocab",
+                    "--out", str(vocab_out), *TINY])
+    plots.main(["--results", str(vocab_out.parent), "--out", str(tmp_path / "fig_vocab")])
+    assert not (tmp_path / "fig_vocab" / "selection" / "random_vs_trained.png").exists()
+    assert "No run of the trained model" in (tmp_path / "fig_vocab" / "summary.md").read_text()

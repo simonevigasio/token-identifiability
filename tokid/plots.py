@@ -381,6 +381,58 @@ def is_shared(res):
     return "variants" in res
 
 
+def is_random(res):
+    return res["meta"].get("init") == "random"
+
+
+def load_trained(res, root):
+    """For a run on the untrained ELF-B (``--elf-weights xsum-random``): the same run on the
+    trained model (tag without "-random": same share mode, objective and documents), if present."""
+    if not is_random(res):
+        return None
+    tag = res["meta"]["tag"].replace("-random", "", 1)
+    f = Path(root) / run_dir(tag, res["meta"]["dataset"], objective_of(res)) / "selection.json"
+    if f.is_file():
+        other = load(f)
+        if (other.get("splits") == res["splits"] and objective_of(other) == objective_of(res)
+                and other.get("share") == res.get("share") and not is_random(other)):
+            return other
+    return None
+
+
+RATE_FIELDS = (("all", "among the prompt's tokens (paper)"), ("vocab_top1", "whole vocabulary, top-1"),
+               ("vocab_top5", "whole vocabulary, top-5"))
+
+
+def fig_random(res, out, trained):
+    """Shared probes on the untrained vs the trained ELF-B (same protocol and documents):
+    test rate per point and layer, solid = random weights, dashed = trained."""
+    names = variant_names(res["variants"])
+    L = res["layers_per_variant"]
+    layers = np.arange(L)
+    elf0 = not trivial_layer0({"meta": res["meta"], "configs": {}})
+    a, b = res["test"]["selected"], trained["test"]["selected"]
+    tests = [t for t in ("id", "ood") if t in a and t in b]
+    fields = [(f, text) for f, text in RATE_FIELDS[:2] if all(f in a[t] and f in b[t] for t in tests)]
+    fig, axes = plt.subplots(len(fields), len(tests), figsize=(5.2 * len(tests), 3.6 * len(fields)), squeeze=False)
+    for i, (field, text) in enumerate(fields):
+        for j, test in enumerate(tests):
+            ax = axes[i][j]
+            rate, tr = _grid(res, "selected", test, field)[0], _grid(trained, "selected", test, field)[0]
+            for v, name in enumerate(names):
+                color = SERIES[v % len(SERIES)]
+                ax.plot(layers, rate[v], color=color, marker="o", label=name)
+                ax.plot(layers, tr[v], color=color, linestyle="--", linewidth=1, alpha=0.7)
+            xticks(ax, layers, elf0)
+            ax.set(xlabel="Layer", ylabel="Test identifiability rate", ylim=(0, 1.02),
+                   title=f"{'In-distribution' if test == 'id' else 'OOD'} test, {text}")
+            ax.title.set_fontsize(9)
+    axes[0][0].legend(title="point (solid: random weights, dashed: trained)", loc="lower left", ncol=2)
+    fig.suptitle(f"Shared probe ({res['share']}): untrained vs trained ELF-B - {res['meta']['tag']} vs "
+                 f"{trained['meta']['tag']}", fontsize=9)
+    save(fig, out, "random_vs_trained")
+
+
 def variant_names(tags):
     """Tags without their common prefix: elf-b-xsum_t0.1 -> t0.1."""
     prefix = os.path.commonprefix(list(tags))
@@ -475,7 +527,7 @@ def fig_shared(res, out, base):
         save(fig, out, "shared_delta")
 
 
-def shared_summary(name, res, base):
+def shared_summary(name, res, base, trained=None):
     names = variant_names(res["variants"])
     L = res["layers_per_variant"]
     elf0 = not trivial_layer0({"meta": res["meta"], "configs": {}})
@@ -506,8 +558,15 @@ def shared_summary(name, res, base):
              f"rounds {res['args']['rungs']} epochs, {len(res['finalists'])} finalists, "
              f"{res['args']['cv_folds']}-fold CV; refit with {res['args']['seeds']} seeds. "
              "Test rate [95% bootstrap CI over prompts]; row = point, column = layer.", "",
-             OBJECTIVE_TEXT[objective_of(res)], "",
-             "Selected configuration per probe (CV mean validation rate over its cells, optimistic):", "",
+             OBJECTIVE_TEXT[objective_of(res)], ""]
+    if is_random(res):
+        lines += [f"ELF-B weights: **untrained** (ELF's own initializers, seed {res['meta'].get('init_seed')}; "
+                  "T5-small encoder pretrained, same prompts, noise and sampler as the trained model). "
+                  + (f"Compared below with the trained model's run `{trained['meta']['tag']}`."
+                     if trained is not None else
+                     "No run of the trained model with the same share mode, objective and documents was found "
+                     "next to this one: no comparison."), ""]
+    lines += ["Selected configuration per probe (CV mean validation rate over its cells, optimistic):", "",
              "| probe | cells | config | CV val rate |", "|---|---|---|---|"]
     for p, (cells, c, v) in enumerate(zip(res["probe_cells"], res["chosen"], res["chosen_cv_rate"])):
         if share == "time":
@@ -534,6 +593,14 @@ def shared_summary(name, res, base):
                       sep, *grid_rows(ded)]
             lines += ["", f"Shared - dedicated, {label} test (percentage points):", "", head, sep,
                       *grid_rows(100 * (rate - ded), fmt="{:+.2f}")]
+        if trained is not None and test in trained["test"]["selected"]:
+            for field, text in RATE_FIELDS:
+                if field in res["test"]["selected"][test] and field in trained["test"]["selected"][test]:
+                    rr, tr = _grid(res, "selected", test, field)[0], _grid(trained, "selected", test, field)[0]
+                    lines += ["", f"Trained ELF-B ({trained['meta']['tag']}), {label} test, {text}:", "", head, sep,
+                              *grid_rows(tr),
+                              "", f"Random - trained ELF-B, {label} test, {text} (percentage points):", "", head,
+                              sep, *grid_rows(100 * (rr - tr), fmt="{:+.2f}")]
         for k in (1, 5):
             field = f"vocab_top{k}"
             if field not in res["test"]["selected"][test]:
@@ -652,14 +719,14 @@ def table(res, configs, layers, key="test_mean"):
     return "\n".join(rows)
 
 
-def summary(results, out, baselines=None, others=None):
+def summary(results, out, baselines=None, others=None, trained=None):
     lines = ["# Token identifiability results", "",
              "Test identifiability rate: fraction of tokens whose nearest same-sentence (same-prompt) "
              "neighbour is the correct one. Column = layer (0 = input to the first block). Cross-validated "
              "experiments: mean ± std over folds; model selection (multidoc): see each section.", ""]
     for name, res in results.items():
         if res["experiment"] == "selection" and is_shared(res):
-            lines += shared_summary(name, res, (baselines or {}).get(name, {}))
+            lines += shared_summary(name, res, (baselines or {}).get(name, {}), (trained or {}).get(name))
             continue
         if res["experiment"] == "selection":
             lines += selection_summary(name, res, (others or {}).get(name))
@@ -705,7 +772,7 @@ def main(argv=None):
     for path in args.results:
         files = sorted(path.glob("*.json")) if path.is_dir() else [path]
         out = args.out or Path("figures") / (path.name if path.is_dir() else path.parent.name)
-        results, baselines, others = {}, {}, {}
+        results, baselines, others, trained = {}, {}, {}, {}
         for f in files:
             res = load(f)
             results[f.stem] = res
@@ -717,6 +784,9 @@ def main(argv=None):
             elif res["experiment"] == "selection" and is_shared(res):
                 baselines[f.stem] = load_baseline(res, f.parent.parent)  # results/<tag>_<dataset>/ next to it
                 fig_shared(res, sub, baselines[f.stem])
+                trained[f.stem] = load_trained(res, f.parent.parent)  # untrained ELF-B: the trained run
+                if trained[f.stem] is not None:
+                    fig_random(res, sub, trained[f.stem])
             elif res["experiment"] == "selection":
                 others[f.stem] = load_prompt_run(res, f.parent.parent)
                 fig_selection(res, sub, others[f.stem])
@@ -724,7 +794,7 @@ def main(argv=None):
                 fig_neighbours(res, sub)
         if results:
             out.mkdir(parents=True, exist_ok=True)
-            summary(results, out, baselines, others)
+            summary(results, out, baselines, others, trained)
             fig_generalization(results, out / "generalization")
             print(f"wrote {out} ({len(results)} result files)")
 

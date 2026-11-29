@@ -45,6 +45,13 @@
 #     OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-b-xsum_share-time DATASETS=multidoc STAGE=select \
 #       sbatch -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0 \
 #       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
+#   Untrained-ELF-B control (--elf-weights xsum-random: ELF's own random initialization, same
+#   T5, prompts and sampler): extraction of all 7 points, then the time-independent shared probes,
+#   compared with the trained model's run of the same objective:
+#     jid=$(MODELS=elf-b-xsum-random_t0 DATASETS=multidoc STAGE=extract sbatch --parsable --array=0 slurm/run.sbatch)
+#     OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-b-xsum-random_share-time DATASETS=multidoc STAGE=select \
+#       sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0 \
+#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 #
 # AI-LAB allows at most 12 h per job. Shortly before the limit, the job requeues itself
 # (up to MAX_RESTARTS times). The experiments resume from their .partial checkpoints and
