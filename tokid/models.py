@@ -160,6 +160,7 @@ def load_bert_small(cache_dir=None, local_files_only=False):
 
     kw = dict(revision=BERT_SMALL[1], cache_dir=cache_dir, local_files_only=local_files_only)
     config = BertConfig.from_json_file(hf_hub_download(BERT_SMALL[0], "config.json", **kw))
+    config._attn_implementation = "eager"   # same with every transformers version (newer ones may pick SDPA)
     model = BertModel(config, add_pooling_layer=False)
     state = torch.load(hf_hub_download(BERT_SMALL[0], "pytorch_model.bin", **kw), map_location="cpu",
                        weights_only=True)

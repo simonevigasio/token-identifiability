@@ -104,6 +104,14 @@ def import_diffuseq(source=DEFAULT_DIFFUSEQ_SOURCE):
             importlib.import_module("diffuseq.rounding"))
 
 
+def eager(config):
+    """Plain (eager) attention, as in the transformers of DiffuSeq's time. Newer transformers
+    leave ``_attn_implementation`` unset (None) on a hand-made config until a model is loaded
+    with from_pretrained, and upstream builds ``BertEncoder(config)`` directly, which then fails."""
+    config._attn_implementation = "eager"
+    return config
+
+
 def build(source, args: dict):
     """(model, diffusion, rounding module) with upstream create_model_and_diffusion's settings.
 
@@ -114,7 +122,7 @@ def build(source, args: dict):
     tm, gd, rounding = import_diffuseq(source)
     if args["config_name"] != "bert-base-uncased" or args.get("use_plm_init", "no") != "no":
         raise ValueError(f"unsupported DiffuSeq config: {args['config_name']}, use_plm_init={args.get('use_plm_init')}")
-    config = BertConfig(hidden_dropout_prob=args["dropout"])
+    config = eager(BertConfig(hidden_dropout_prob=args["dropout"]))
     hidden = args["hidden_dim"]
     model = tm.TransformerNetModel(input_dims=hidden, output_dims=hidden * 2 if args["learn_sigma"] else hidden,
                                    hidden_t_dim=args["hidden_t_dim"], dropout=args["dropout"], config=config,

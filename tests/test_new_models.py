@@ -24,12 +24,12 @@ TINY_ARGS = dict(config_name="bert-base-uncased", use_plm_init="no", dropout=0.1
 def tiny_diffuseq():
     if not diffuseq_available:
         pytest.skip("DiffuSeq source not prepared (python scripts/prepare_diffuseq.py)")
-    from tokid.diffuseq import import_diffuseq
+    from tokid.diffuseq import eager, import_diffuseq
 
     tm, gd, rounding = import_diffuseq(DEFAULT_DIFFUSEQ_SOURCE)
     torch.manual_seed(0)
-    config = BertConfig(vocab_size=60, hidden_size=32, num_hidden_layers=3, num_attention_heads=4,
-                        intermediate_size=64, max_position_embeddings=64)
+    config = eager(BertConfig(vocab_size=60, hidden_size=32, num_hidden_layers=3, num_attention_heads=4,
+                              intermediate_size=64, max_position_embeddings=64))
     model = tm.TransformerNetModel(input_dims=8, output_dims=8, hidden_t_dim=8, dropout=0.1, config=config,
                                    vocab_size=60, init_pretrained="no").eval()
     betas = gd.get_named_beta_schedule("sqrt", 20)
