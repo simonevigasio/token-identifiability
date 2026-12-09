@@ -287,7 +287,8 @@ def main_multidoc(args, p):
                                                    args.cache_dir)
         labels = extractor.all_points()
         tags = {l: f"{DIFFUSEQ_HEADS[args.diffuseq_weights]}_{l}" for l in labels}
-        run, run_batch, embedding_of = extractor.run_points, extractor.run_batch, extractor.model
+        # DiffuSeq's model is a plain nn.Module: its token table is model.word_embedding
+        run, run_batch, embedding_of = extractor.run_points, extractor.run_batch, extractor.model.word_embedding
     else:
         obs = ELFObservation(t=1.0, mode="decoder", noise_seed=args.elf_noise_seed)  # mode/t unused by run_points
         extractor, tokenizer, meta = load_elf(args.elf_source, obs, args.cache_dir, args.local_files_only,
@@ -308,7 +309,8 @@ def main_multidoc(args, p):
                 f.unlink(missing_ok=True)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     prompts = load_multidoc(args.dataset, tokenizer, args.cache_dir)
-    embedding = embedding_of.get_input_embeddings().weight.detach().float().cpu()
+    table = embedding_of if isinstance(embedding_of, torch.nn.Embedding) else embedding_of.get_input_embeddings()
+    embedding = table.weight.detach().float().cpu()
     if args.model == "elf" and isinstance(extractor.encoder, BertLatent):
         stats, calibration = calibrate_bert(extractor.encoder, args.dataset, prompts, device, args.cache_dir,
                                             args.local_files_only)

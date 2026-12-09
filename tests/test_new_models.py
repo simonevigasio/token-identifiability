@@ -232,3 +232,29 @@ def test_extract_queries_hidden_scale(tmp_path):
     assert torch.load(out, weights_only=False)["meta"]["hidden_scale"] == 64.0
     from tokid.models import ELF_WEIGHTS
     assert all(ELF_WEIGHTS[w]["hidden_scale"] == 64.0 for w in ("deen", "deen-random", "deen-bert"))
+
+
+def test_diffuseq_extraction_cli(tiny_diffuseq, tmp_path, monkeypatch):
+    """tokid.extract --model diffuseq end to end (tiny model, a few prompts): all 7 points written."""
+    import tokid.diffuseq as dq
+    import tokid.extract as extract
+
+    model, diffusion, rounding = tiny_diffuseq
+    ext = DiffuSeqTrajectoryExtractor(model, diffusion, rounding, seq_len=24, sep_id=2, pad_id=0)
+
+    class Tok:
+        cls_token_id, sep_token_id, pad_token_id = 1, 2, 0
+
+    monkeypatch.setattr(dq, "load_diffuseq", lambda *a, **k: (ext, Tok(), {"model": "DiffuSeq (tiny)"}))
+    prompts = [{"ids": prompt(k).tolist(), "domain": "ab"[k % 2], "length": 7, "queries": [1, 3, 5], "text": "x"}
+               for k in range(5)]
+    monkeypatch.setattr(extract, "load_multidoc", lambda *a, **k: prompts)
+    try:
+        extract.main(["--model", "diffuseq", "--dataset", "multidoc64", "--device", "cpu", "--batch-size", "2",
+                      "--out-dir", str(tmp_path), "--diffuseq-source", str(DEFAULT_DIFFUSEQ_SOURCE)])
+    finally:
+        torch.set_grad_enabled(True)  # extract.main turns autograd off for the whole process
+    for p in ext.all_points():
+        f = torch.load(tmp_path / f"diffuseq-qqp_{p}_multidoc64.pt", weights_only=False)
+        assert f["meta"]["point"]["label"] == p and f["meta"]["hidden_shape"] == [4, 15, 32]
+        torch.testing.assert_close(f["embedding"], model.word_embedding.weight.detach())
