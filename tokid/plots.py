@@ -2,6 +2,8 @@
 
     python -m tokid.plots --results results/elf-b_mrpc
     python -m tokid.plots --pipeline results/t5-small_mrpc results/elf-b_mrpc --out figures/pipeline_mrpc
+    python -m tokid.plots --compare results/diffuseq-qqp_share-time_multidoc64 results/elf-b-deen_share-time_multidoc64 \
+        --out figures/compare_share-time_multidoc64
 
 Writes PNG + PDF figures and a ``summary.md`` with all mean rates.
 """
@@ -56,8 +58,9 @@ def title_of(res):
 
 
 def trivial_layer0(res):
-    """hidden[0] equals the target for T5 (token embeddings) and for target='input'."""
-    return res.get("target") == "input" or not res["meta"]["model"].startswith("ELF")
+    """hidden[0] equals the target for T5 (token embeddings) and for target='input'. For ELF
+    and DiffuSeq, hidden[0] is the input of block 1, a real data point."""
+    return res.get("target") == "input" or not res["meta"]["model"].startswith(("ELF", "DiffuSeq"))
 
 
 def layer_axis(res):
@@ -756,12 +759,83 @@ def summary(results, out, baselines=None, others=None, trained=None):
     (out / "summary.md").write_text("\n".join(lines))
 
 
+def describe_model(meta):
+    """One line on what a run's model is (for the comparison of several runs)."""
+    m = meta["model"]
+    if m.startswith("DiffuSeq"):
+        return f"{m}: 12-layer BERT-base denoiser, 128-d word embeddings, 2000-step sampling"
+    enc = meta.get("encoder") or ""
+    init = "untrained (random) weights" if meta.get("init") == "random" else "trained weights"
+    return f"{m}: {init}, prompt encoder {enc.split('/')[-1]}"
+
+
+def fig_compare(runs, out):
+    """Shared probes of several models on the same documents: test rate per layer, mean
+    over the trajectory points (line) and min..max over the points (band); summary.md with
+    the per-layer numbers. ``runs``: {name: selection result of a --share time run}."""
+    tests = [t for t in ("id", "ood") if all(t in r["test"]["selected"] for r in runs.values())]
+    fields = [(f, text) for f, text in RATE_FIELDS[:2]
+              if all(f in r["test"]["selected"][t] for r in runs.values() for t in tests)]
+    fig, axes = plt.subplots(len(fields), len(tests), figsize=(5.2 * len(tests), 3.6 * len(fields)), squeeze=False)
+    lines = ["# Shared probes, model comparison", "",
+             "Same documents and protocol for every run; rate = mean over the trajectory points of the "
+             "selected shared probe's test rate (min..max over the points in brackets); row = model, "
+             "column = layer (in = input of block 1).", ""]
+    for name, r in runs.items():
+        lines.append(f"* `{name}`: {describe_model(r['meta'])}; points {', '.join(variant_names(r['variants']))}")
+    for i, (field, text) in enumerate(fields):
+        for j, test in enumerate(tests):
+            ax = axes[i][j]
+            L = max(r["layers_per_variant"] for r in runs.values())
+            cols = ["in"] + [str(k) for k in range(1, L)]
+            lines += ["", f"{'In-distribution' if test == 'id' else 'OOD'} test, {text}:", "",
+                      "| model | " + " | ".join(cols) + " |", "|---|" + "---|" * L]
+            for k, (name, r) in enumerate(runs.items()):
+                rate = _grid(r, "selected", test, field)[0]
+                mean, lo, hi = rate.mean(0), rate.min(0), rate.max(0)
+                layers = np.arange(rate.shape[1])
+                color = SERIES[k % len(SERIES)]
+                ax.plot(layers, mean, color=color, marker="o", label=name)
+                ax.fill_between(layers, lo, hi, color=color, alpha=0.15, linewidth=0)
+                lines.append(f"| {name} | " + " | ".join(f"{m:.3f} [{a:.2f}-{b:.2f}]" for m, a, b in zip(mean, lo, hi))
+                             + " |")
+            xticks(ax, np.arange(L), True)
+            ax.set(xlabel="Layer", ylabel="Test identifiability rate", ylim=(0, 1.02),
+                   title=f"{'In-distribution' if test == 'id' else 'OOD'} test, {text}")
+            ax.title.set_fontsize(9)
+    axes[0][0].legend(title="mean over points (band: min..max)", loc="lower left")
+    fig.suptitle("Time-independent shared probes: model comparison", fontsize=9)
+    save(fig, out, "compare_layers")
+    (out / "summary.md").write_text("\n".join(lines) + "\n")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--results", type=Path, nargs="*", default=[], help="Result directories (or JSON files).")
     p.add_argument("--pipeline", type=Path, nargs=2, metavar=("T5_SMALL_DIR", "ELF_DIR"))
+    p.add_argument("--compare", type=Path, nargs="+", default=None,
+                   help="Result directories of shared-probe runs on the same documents: one comparison figure.")
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args(argv)
+
+    if args.compare:
+        runs = {}
+        for path in args.compare:
+            f = path / "selection.json" if path.is_dir() else path
+            if not f.is_file():
+                print(f"skip {path} (no selection.json yet)")
+                continue
+            res = load(f)
+            if not is_shared(res):
+                raise SystemExit(f"{f}: not a shared-probe run")
+            runs[res["meta"]["tag"] + ("_vocab" if objective_of(res) == "vocab" else "")] = res
+        if runs:
+            splits = [r["splits"] for r in runs.values()]
+            if any(s != splits[0] for s in splits):
+                raise SystemExit("the runs do not use the same documents and splits")
+            out = args.out or Path("figures") / "compare"
+            fig_compare(runs, out)
+            print(f"wrote {out} ({len(runs)} runs)")
 
     if args.pipeline:
         t5_dir, elf_dir = args.pipeline

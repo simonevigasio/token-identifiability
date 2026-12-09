@@ -2,7 +2,9 @@
 validation set of the conditional ELF-B translation checkpoint, and two prompt sets for the
 ELF-B XSum (summarization) checkpoint: ``docmix`` (six domains, all prompts 256 tokens) and
 ``multidoc`` (17 sources, prompts of 64-512 tokens, the model-selection protocol of
-tokid.selection)."""
+tokid.selection). ``multidoc64`` is ``multidoc`` with every prompt 64 tokens long, for the
+models that take at most 64 prompt tokens (ELF-B De-En, DiffuSeq); its documents are the
+same for the T5 and the BERT tokenizer."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,9 +104,21 @@ class MultiDocSpec:
     queries_per_doc: int = 64
     min_docs: int = 40
     seed: int = 0
+    # Tokenizers a document must fit (``lengths``) under, so that every listed tokenizer
+    # gets the very same documents: "t5" (T5-small, ELF) and "bert" (bert-base-uncased
+    # WordPiece, shared by BERT-small and DiffuSeq). Only "t5" for multidoc, so its
+    # documents are unchanged.
+    tokenizers: tuple = ("t5",)
 
 
-MULTIDOC = {"multidoc": MultiDocSpec()}
+# multidoc64: the same sources, OOD split and rules, every prompt 64 tokens. ELF-B De-En
+# (prompt <= 64 rows) and DiffuSeq (source + target <= 128 rows) take no longer prompts.
+# A document is kept only if it has 64 tokens under both tokenizers, so the T5 models and
+# the BERT-tokenized ones (DiffuSeq, ELF-B with a BERT encoder) see the same documents.
+#   T5:   first 63 tokens + </s>                -> queries: all 63 text tokens
+#   BERT: [CLS] + first 62 tokens + [SEP]       -> queries: all 62 text tokens
+MULTIDOC = {"multidoc": MultiDocSpec(),
+            "multidoc64": MultiDocSpec(lengths=(64,), tokenizers=("t5", "bert"))}
 PILE_SETS = {**PILE_DOMAINS, "stackexchange": "StackExchange", "github": "Github", "uspto": "USPTO Backgrounds",
              "pmc": "PubMed Central", "arxiv": "ArXiv", "dm_math": "DM Mathematics", "nih": "NIH ExPorter",
              "hackernews": "HackerNews", "enron": "Enron Emails", "europarl": "EuroParl",
@@ -188,61 +202,104 @@ def load_docmix(name: str = "docmix", tokenizer=None, cache_dir: str | None = No
     return [p for d in spec.domains for p in found[d]]
 
 
+BERT_TOKENIZER = ("google-bert/bert-base-uncased", "86b5e0934494bd15c9632b12f734a8a67f723594")
+
+
+def load_t5_tokenizer(cache_dir=None):
+    from transformers import AutoTokenizer
+    from tokid.models import T5_REVISIONS
+
+    return AutoTokenizer.from_pretrained("google-t5/t5-small", revision=T5_REVISIONS["google-t5/t5-small"],
+                                         cache_dir=cache_dir)
+
+
+def load_bert_tokenizer(cache_dir=None):
+    """bert-base-uncased WordPiece (pinned). BERT-small (google/bert_uncased_L-4_H-512_A-8)
+    and DiffuSeq's checkpoints use exactly this vocabulary (tokid.models checks it)."""
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(BERT_TOKENIZER[0], revision=BERT_TOKENIZER[1], cache_dir=cache_dir)
+
+
+def tokenizer_kind(tokenizer) -> str:
+    """"bert" for a WordPiece tokenizer with [CLS]/[SEP], else "t5"."""
+    return "bert" if getattr(tokenizer, "cls_token_id", None) is not None else "t5"
+
+
 def load_multidoc(name: str = "multidoc", tokenizer=None, cache_dir: str | None = None, spec=None):
     """-> list of prompts {"ids", "text", "domain", "length", "queries"}, grouped by source
-    in MultiDocSpec order. ``queries``: the sorted positions whose hidden states are kept."""
+    in MultiDocSpec order. ``queries``: the sorted positions whose hidden states are kept.
+
+    The documents are chosen with the T5 tokenizer (and, if ``spec.tokenizers`` lists it,
+    must also have enough BERT tokens), so they do not depend on ``tokenizer``. The ids are
+    those of ``tokenizer``: T5 = first L - 1 tokens + </s>; BERT = [CLS] + first L - 2
+    tokens + [SEP] (spec must list "bert"). Queries are text positions, never a special token."""
     import numpy as np
     from huggingface_hub import snapshot_download
 
     spec = spec or MULTIDOC[name]
-    if tokenizer is None:
-        from transformers import AutoTokenizer
-        from tokid.models import T5_REVISIONS
-
-        tokenizer = AutoTokenizer.from_pretrained("google-t5/t5-small", revision=T5_REVISIONS["google-t5/t5-small"],
-                                                  cache_dir=cache_dir)
-    eos = tokenizer.eos_token_id
+    t5 = load_t5_tokenizer(cache_dir) if tokenizer is None or tokenizer_kind(tokenizer) != "t5" else tokenizer
+    kind = "t5" if tokenizer is None else tokenizer_kind(tokenizer)
+    if kind not in spec.tokenizers:
+        raise ValueError(f"{name}: documents are not chosen for the {kind} tokenizer (spec.tokenizers = "
+                         f"{spec.tokenizers})")
+    bert = None
+    if "bert" in spec.tokenizers:
+        bert = tokenizer if kind == "bert" else load_bert_tokenizer(cache_dir)
+    eos = t5.eos_token_id
     per_bucket = spec.docs_per_source // len(spec.lengths)
     need = {s: {L: per_bucket for L in spec.lengths} for s in spec.sources}
     found = {s: [] for s in spec.sources}
     rng = {s: np.random.default_rng([spec.seed, k]) for k, s in enumerate(spec.sources)}
+    max_len = max(spec.lengths)
 
-    def add(source, ids):
-        """ids: document tokens without </s>; True if the source is full."""
-        fits = [L for L in spec.lengths if need[source][L] > 0 and len(ids) >= L - 1]
+    def bert_ids(text):
+        # 6 characters per token is ample, even for code and maths
+        return bert(text[:6 * max_len], add_special_tokens=False, verbose=False)["input_ids"]
+
+    def add(source, ids, text=None):
+        """ids: T5 document tokens without </s>; text: the document (for BERT). True if the source is full."""
+        b = bert_ids(text) if bert is not None else None
+        fits = [L for L in spec.lengths if need[source][L] > 0 and len(ids) >= L - 1 and (b is None or len(b) >= L - 2)]
         if fits:
             w = np.array([need[source][L] for L in fits], dtype=float)
             L = int(rng[source].choice(fits, p=w / w.sum()))
             need[source][L] -= 1
-            found[source].append({"ids": [int(i) for i in ids[:L - 1]] + [eos], "domain": source, "length": L})
+            if kind == "t5":
+                out = [int(i) for i in ids[:L - 1]] + [eos]
+            else:
+                out = [bert.cls_token_id] + [int(i) for i in b[:L - 2]] + [bert.sep_token_id]
+            found[source].append({"ids": out, "domain": source, "length": L})
         return sum(need[source].values()) == 0
 
     if "xsum" in found:
         root = snapshot_download(XSUM_DATA[0], repo_type="dataset", revision=XSUM_DATA[1], cache_dir=cache_dir)
-        for cond in read_arrow_dir(root).column("condition_input_ids").to_pylist():
-            if add("xsum", cond[:-1] if cond and cond[-1] == eos else cond):
+        table = read_arrow_dir(root)
+        texts = table.column("input").to_pylist() if bert is not None else None
+        for k, cond in enumerate(table.column("condition_input_ids").to_pylist()):
+            if add("xsum", cond[:-1] if cond and cond[-1] == eos else cond, texts[k].strip() if texts else None):
                 break
     wanted = {PILE_SETS[s]: s for s in spec.sources if s in PILE_SETS}
     if wanted:
-        max_len = max(spec.lengths)
         for source, text in iter_pile(wanted, cache_dir):
             if sum(need[source].values()) == 0:
                 continue
             text = text.strip()
             # 6 characters per token is ample, even for code and maths
-            add(source, tokenizer(text[:6 * max_len], add_special_tokens=False, verbose=False)["input_ids"])
+            add(source, t5(text[:6 * max_len], add_special_tokens=False, verbose=False)["input_ids"], text)
             if all(sum(n.values()) == 0 for n in need.values()):
                 break
     short = {s: len(v) for s, v in found.items() if len(v) < spec.min_docs}
     if short:
         raise ValueError(f"too few documents for {short} (need >= {spec.min_docs})")
     prompts = [p for s in spec.sources for p in found[s]]
+    first = 1 if kind == "bert" else 0           # [CLS] is never a query
     for i, p in enumerate(prompts):
-        n_cand = len(p["ids"]) - 1  # never the final </s>
+        n_cand = len(p["ids"]) - 1 - first       # never the final </s> / [SEP]
         k = min(spec.queries_per_doc, n_cand)
-        p["queries"] = sorted(int(q) for q in np.random.default_rng([spec.seed, 1_000_003, i]).choice(
+        p["queries"] = sorted(first + int(q) for q in np.random.default_rng([spec.seed, 1_000_003, i]).choice(
             n_cand, k, replace=False))
-        p["text"] = tokenizer.decode(p["ids"])
+        p["text"] = (tokenizer or t5).decode(p["ids"])
     return prompts
 
 

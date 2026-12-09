@@ -3,7 +3,12 @@
 Afterwards the jobs can run with HF_HUB_OFFLINE=1 / HF_DATASETS_OFFLINE=1, so compute
 nodes never need network access.
 
-    python -m tokid.prefetch --models t5-small t5-base elf-b elf-b-de-en elf-b-xsum --datasets mrpc cola mnli wmt14 docmix multidoc
+    python -m tokid.prefetch --models t5-small t5-base elf-b elf-b-de-en elf-b-xsum elf-b-deen-bert diffuseq-qqp \
+        --datasets mrpc cola mnli wmt14 docmix multidoc multidoc64
+
+elf-b-deen-bert: BERT-small (google/bert_uncased_L-4_H-512_A-8) + the De-En checkpoint.
+diffuseq-qqp: only checks the files of scripts/prepare_diffuseq.py (Google Drive download) and
+loads the bert-base-uncased tokenizer; run that script first.
 """
 
 import argparse
@@ -15,7 +20,7 @@ from tokid.models import DEFAULT_ELF_SOURCE, ELF_WEIGHTS, ELFObservation, load_e
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    models = ["t5-small", "t5-base", "elf-b", "elf-b-de-en", "elf-b-xsum"]
+    models = ["t5-small", "t5-base", "elf-b", "elf-b-de-en", "elf-b-xsum", "elf-b-deen-bert", "diffuseq-qqp"]
     p.add_argument("--models", nargs="+", default=models, choices=models)
     p.add_argument("--datasets", nargs="+", choices=DATASET_NAMES, default=DATASET_NAMES)
     p.add_argument("--elf-source", type=Path, default=DEFAULT_ELF_SOURCE)
@@ -26,6 +31,12 @@ def main(argv=None):
         texts = load_texts(name, cache_dir=args.cache_dir)
         print(f"[prefetch] dataset {name}: {len(texts)} examples")
     for model in args.models:
+        if model == "diffuseq-qqp":
+            from tokid.diffuseq import load_diffuseq
+
+            _, _, meta = load_diffuseq("qqp", cache_dir=args.cache_dir)
+            print(f"[prefetch] {meta['model']}: {meta['checkpoint']}")
+            continue
         if model.startswith("elf-b"):
             weights = "owt" if model == "elf-b" else model.removeprefix("elf-b-")
             # The XSum loader only accepts observations that occur in sampling (not the

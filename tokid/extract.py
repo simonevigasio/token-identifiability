@@ -17,6 +17,10 @@ Example:
     python -m tokid.extract --model elf --elf-weights xsum --dataset multidoc   # all 7 points
     python -m tokid.extract --model elf --elf-weights xsum-random --dataset multidoc   # untrained ELF-B
     python -m tokid.extract --model t5 --t5-name google-t5/t5-small --dataset multidoc
+    python -m tokid.extract --model elf --elf-weights deen --dataset multidoc64        # all 7 elf-b-deen_* points
+    python -m tokid.extract --model elf --elf-weights deen-random --dataset multidoc64 # untrained, De-En shape
+    python -m tokid.extract --model elf --elf-weights deen-bert --dataset multidoc64   # BERT-small encoder
+    python -m tokid.extract --model diffuseq --dataset multidoc64                      # all 7 diffuseq-qqp_* points
 """
 
 import argparse
@@ -29,7 +33,7 @@ import numpy as np
 import torch
 
 from tokid.data import (DATASET_NAMES, DATASETS, DOCMIX, MULTIDOC, TRANSLATION, load_docmix, load_multidoc, load_texts,
-                        load_translation)
+                        load_translation, tokenizer_kind)
 from tokid.models import DEFAULT_ELF_SOURCE, ELF_WEIGHTS, ELFObservation, load_elf, load_t5
 
 
@@ -41,10 +45,13 @@ def resolve_device(name: str) -> torch.device:
 
 ELF_DEFAULTS = {"elf_weights": "owt", "elf_t": 1.0, "elf_mode": "denoiser", "elf_cfg_scale": 1.0,
                 "elf_guidance": 1.0, "elf_self_cond": "zero"}
-ELF_HEADS = {"owt": "elf-b", "de-en": "elf-b-de-en", "xsum": "elf-b-xsum", "xsum-random": "elf-b-xsum-random"}
-# Which datasets each checkpoint is run on.
+ELF_HEADS = {"owt": "elf-b", "de-en": "elf-b-de-en", "xsum": "elf-b-xsum", "xsum-random": "elf-b-xsum-random",
+             "deen": "elf-b-deen", "deen-random": "elf-b-deen-random", "deen-bert": "elf-b-deen-bert"}
+# Which datasets each checkpoint is run on. The De-En trajectory runs take prompts of <= 64
+# tokens, hence multidoc64 only.
 ELF_DATASETS = {"owt": set(DATASETS), "de-en": set(TRANSLATION), "xsum": {*DOCMIX, *MULTIDOC},
-                "xsum-random": {*DOCMIX, *MULTIDOC}}
+                "xsum-random": {*DOCMIX, *MULTIDOC}, "deen": {"multidoc64"}, "deen-random": {"multidoc64"},
+                "deen-bert": {"multidoc64"}}
 
 
 def model_tag(args) -> str:
@@ -123,10 +130,15 @@ def extract(extractor, tokenizer, texts, add_eos=True, log_every=100, targets=No
     }
 
 
-def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_every=100):
+def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_every=100, run_batch=None,
+                    batch_size=1, hidden_scale=1.0):
     """Query-position features of many prompts, for several observation points at once.
 
-    run(ids, index) -> {label: {"tokens", "hidden"}}. For every label, the hidden states
+    run(ids, index) -> {label: {"tokens", "hidden"}}; or, with ``run_batch`` and
+    ``batch_size`` > 1, run_batch(list of ids, list of indices) -> a list of those (the
+    result must not depend on the batch, e.g. DiffuSeq's per-prompt noise). ``hidden_scale``: the
+    states are stored divided by it (a power of two, so float16 keeps its relative precision),
+    for models whose states exceed float16's range; recorded in the meta. For every label, the hidden states
     of the prompts' ``queries`` positions go to a float16 .npy file (written in place via
     memmap); the token arrays, the T5 embedding matrix and the meta go to the .pt file,
     which is written last, so its existence means the extraction is complete. Progress
@@ -153,28 +165,35 @@ def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_e
             print(f"[extract] resuming at prompt {state['done']}/{len(ids)}", flush=True)
     mm = {}
     start = time.time()
-    for i in range(state["done"], len(ids)):
-        out = run(ids[i], i)
-        if i == 0:
-            torch.testing.assert_close(out[labels[0]]["tokens"].float().cpu(), embedding[ids[0]])
-        for l in labels:
-            h = torch.stack(out[l]["hidden"])[:, prompts[i]["queries"]]
-            if l not in mm:
-                shape = (h.shape[0], int(q_off[-1]), h.shape[-1])
-                mode = "r+" if state["done"] > 0 else "w+"
-                mm[l] = np.lib.format.open_memmap(partial[l], mode=mode, dtype=np.float16, shape=shape)
-            h16 = h.to(torch.float16)
-            if not bool(torch.isfinite(h16).all()):
-                raise OverflowError(f"prompt {i}, {l}: hidden states exceed the float16 range")
-            mm[l][:, q_off[i]:q_off[i + 1]] = h16.cpu().numpy()
-        if (i + 1) % log_every == 0 or i + 1 == len(ids):
+    step = batch_size if run_batch is not None else 1
+    i = state["done"]
+    while i < len(ids):
+        # batches never cross a checkpoint, so a resumed run makes the same batches
+        j = min(i + step, len(ids), (i // log_every + 1) * log_every)
+        outs = run_batch(ids[i:j], list(range(i, j))) if run_batch is not None else [run(ids[i], i)]
+        for k, out in zip(range(i, j), outs):
+            if k == 0:
+                torch.testing.assert_close(out[labels[0]]["tokens"].float().cpu(), embedding[ids[0]])
+            for l in labels:
+                h = torch.stack(out[l]["hidden"])[:, prompts[k]["queries"]]
+                if l not in mm:
+                    shape = (h.shape[0], int(q_off[-1]), h.shape[-1])
+                    mode = "r+" if state["done"] > 0 else "w+"
+                    mm[l] = np.lib.format.open_memmap(partial[l], mode=mode, dtype=np.float16, shape=shape)
+                h16 = (h / hidden_scale).to(torch.float16)
+                if not bool(torch.isfinite(h16).all()):
+                    raise OverflowError(f"prompt {k}, {l}: hidden states exceed the float16 range "
+                                        f"(max |h| {float(h.abs().max()):.0f}, hidden_scale {hidden_scale:g})")
+                mm[l][:, q_off[k]:q_off[k + 1]] = h16.cpu().numpy()
+        if j % log_every == 0 or j == len(ids):
             for m in mm.values():
                 m.flush()
-            state["done"] = i + 1
+            state["done"] = j
             tmp = progress.with_name(progress.name + ".tmp")  # atomic: a kill never leaves a torn file
             tmp.write_text(json.dumps(state))
             os.replace(tmp, progress)
-            print(f"  {i + 1}/{len(ids)} prompts ({time.time() - start:.0f}s)", flush=True)
+            print(f"  {j}/{len(ids)} prompts ({time.time() - start:.0f}s)", flush=True)
+        i = j
     # Finalize label by label. Each step is idempotent, so a kill in the middle of this
     # loop is resumed too: finished labels are skipped, a renamed .npy is reused.
     for l in labels:
@@ -191,7 +210,8 @@ def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_e
                  "domains": [p["domain"] for p in prompts], "doc_lengths": torch.tensor([p["length"] for p in prompts]),
                  "texts": [p["text"] for p in prompts],
                  "meta": {**base_meta(l), "hidden_file": npy[l].name, "hidden_shape": list(shape),
-                          "hidden_dtype": "float16", "num_sentences": len(ids), "num_tokens": int(offsets[-1]),
+                          "hidden_dtype": "float16", "hidden_scale": hidden_scale,
+                          "num_sentences": len(ids), "num_tokens": int(offsets[-1]),
                           "num_queries": int(q_off[-1]), "min_len": int(lengths.min()), "max_len": int(lengths.max()),
                           "mean_len": float(lengths.float().mean()),
                           "layer_names": ["input"] + [f"block {k}" for k in range(1, shape[0])]}}
@@ -203,27 +223,71 @@ def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_e
     progress.unlink(missing_ok=True)
 
 
+def calibrate_bert(encoder, dataset, prompts, device, cache_dir=None, local_files_only=False):
+    """Per-dimension mean / std of BERT-small's and T5-small's prompt encodings over every
+    token of the *dev* prompts (tokid.selection.protocol_splits with its defaults; no test
+    prompt is used). Both encode each prompt alone, as ELF's prompt rows are."""
+    from tokid.data import load_multidoc
+    from tokid.models import ELF_ENCODER
+    from tokid.selection import protocol_splits
+
+    spec = MULTIDOC[dataset]
+    t5, t5_tok, _ = load_t5(ELF_ENCODER, cache_dir, local_files_only, device)
+    t5_prompts = load_multidoc(dataset, t5_tok, cache_dir)
+    if [q["domain"] for q in t5_prompts] != [q["domain"] for q in prompts]:
+        raise ValueError("T5 and BERT prompts are not the same documents")
+    dev = protocol_splits([q["domain"] for q in prompts], [q["length"] for q in prompts], spec.ood)["dev"]
+    sums = {}
+    for name, fn, ps in (("bert", encoder.raw, prompts), ("t5", lambda i: t5(i)["hidden"][-1], t5_prompts)):
+        h = torch.cat([fn(torch.tensor(ps[d]["ids"])).double().cpu() for d in dev])
+        sums[f"{name}_mean"], sums[f"{name}_std"] = h.mean(0), h.std(0)
+    del t5
+    stats = {k: v.float() for k, v in sums.items()}
+    info = {"prompts": len(dev), "split": "dev (tokid.selection.protocol_splits, seed 0)",
+            "mean_abs_bert_mean": float(stats["bert_mean"].abs().mean()),
+            "mean_bert_std": float(stats["bert_std"].mean()), "mean_t5_std": float(stats["t5_std"].mean())}
+    return stats, info
+
+
 def main_multidoc(args, p):
-    """--dataset multidoc: query positions only; ELF XSum: all trajectory points at once."""
-    from tokid.models import ELFTrajectoryExtractor
+    """--dataset multidoc / multidoc64: query positions only; trajectory models (ELF XSum /
+    De-En, DiffuSeq): all points of the sampling trajectory at once."""
+    from tokid.models import BertLatent, ELFTrajectoryExtractor
 
     if args.no_eos or args.max_examples or args.out is not None:
         p.error("multidoc: the prompts are fixed (tokid.data.MultiDocSpec); no --no-eos / --max-examples / --out")
     if args.model == "elf":
         if not ELF_WEIGHTS[args.elf_weights].get("trajectory"):
-            p.error("multidoc is for --elf-weights xsum / xsum-random")
+            p.error("multidoc is for the trajectory checkpoints: --elf-weights xsum / xsum-random / deen / "
+                    "deen-random / deen-bert")
+        if args.dataset not in ELF_DATASETS[args.elf_weights]:
+            p.error(f"--elf-weights {args.elf_weights} runs on --dataset "
+                    f"{' / '.join(sorted(ELF_DATASETS[args.elf_weights]))}")
         if args.variant is not None or any(getattr(args, k) != v for k, v in ELF_DEFAULTS.items() if k != "elf_weights"):
             p.error("multidoc with ELF writes all trajectory points (t = 0, 0.1 ... 0.9, decoder) in one run; "
                     "no --variant / --elf-* options")
+    if args.model == "diffuseq" and args.dataset != "multidoc64":
+        p.error("DiffuSeq takes sources of <= 64 tokens: --dataset multidoc64")
     device = resolve_device(args.device)
     torch.set_grad_enabled(False)
     spec = MULTIDOC[args.dataset]
+    run_batch, calibration = None, None
     if args.model == "t5":
         extractor, tokenizer, meta = load_t5(args.t5_name, args.cache_dir, args.local_files_only, device)
         labels, tags = ["t5"], {"t5": model_tag(args)}
+        embedding_of = extractor.encoder
 
         def run(ids, index):
             return {"t5": extractor(ids, index)}
+    elif args.model == "diffuseq":
+        from tokid.diffuseq import DIFFUSEQ_HEADS, load_diffuseq
+
+        extractor, tokenizer, meta = load_diffuseq(args.diffuseq_weights, args.diffuseq_source,
+                                                   args.diffuseq_checkpoints, device, args.elf_noise_seed,
+                                                   args.cache_dir)
+        labels = extractor.all_points()
+        tags = {l: f"{DIFFUSEQ_HEADS[args.diffuseq_weights]}_{l}" for l in labels}
+        run, run_batch, embedding_of = extractor.run_points, extractor.run_batch, extractor.model
     else:
         obs = ELFObservation(t=1.0, mode="decoder", noise_seed=args.elf_noise_seed)  # mode/t unused by run_points
         extractor, tokenizer, meta = load_elf(args.elf_source, obs, args.cache_dir, args.local_files_only,
@@ -232,7 +296,7 @@ def main_multidoc(args, p):
             raise TypeError("expected the trajectory extractor")
         labels = extractor.all_points()
         tags = {l: f"{ELF_HEADS[args.elf_weights]}_{l}" for l in labels}
-        run = extractor.run_points
+        run, embedding_of = extractor.run_points, extractor.encoder
     out_paths = {l: args.out_dir / f"{tags[l]}_{args.dataset}.pt" for l in labels}
     done = [str(o) for o in out_paths.values() if o.exists()]
     if len(done) == len(out_paths) and not args.overwrite:  # partly done: resume the rest
@@ -244,25 +308,40 @@ def main_multidoc(args, p):
                 f.unlink(missing_ok=True)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     prompts = load_multidoc(args.dataset, tokenizer, args.cache_dir)
-    embedding = extractor.encoder.get_input_embeddings().weight.detach().float().cpu()
+    embedding = embedding_of.get_input_embeddings().weight.detach().float().cpu()
+    if args.model == "elf" and isinstance(extractor.encoder, BertLatent):
+        stats, calibration = calibrate_bert(extractor.encoder, args.dataset, prompts, device, args.cache_dir,
+                                            args.local_files_only)
+        extractor.encoder.set_calibration(stats)
+        calibration = {**calibration, **{k: v.tolist() for k, v in stats.items()}}
+        print(f"[extract] BERT latent calibrated to T5-small on {calibration['prompts']} dev prompts", flush=True)
     print(f"[extract] {meta['model']} on {args.dataset}: {len(prompts)} prompts, points {labels}, device={device}",
           flush=True)
 
     def base_meta(label):
         m = {**meta, "tag": tags[label], "dataset": args.dataset, "add_eos": True, "rows": "prompt",
              "domain_names": list(spec.sources), "ood_domains": list(spec.ood), "lengths": list(spec.lengths),
-             "queries_per_doc": spec.queries_per_doc}
+             "queries_per_doc": spec.queries_per_doc, "tokenizer": tokenizer_kind(tokenizer)}
         if args.model == "elf":
             m["observation"] = {**m["observation"], "t": 1.0 if label == "decoder" else float(label[1:]),
                                 "mode": "decoder" if label == "decoder" else "denoiser"}
+        if args.model == "diffuseq":
+            m["point"] = {"label": label, "step": extractor.step_of(label),
+                          "t": 1.0 - extractor.step_of(label) / extractor.T}
+        if calibration is not None:
+            m["calibration"] = calibration
         return m
 
-    extract_queries(run, labels, prompts, out_paths, embedding, base_meta)
+    # ELF-B De-En's residual stream reaches ~1e4-1e5: stored / 2^k (the same k for every point and
+    # layer of a model, so a shared probe sees one fixed rescaling of all its cells)
+    scale = ELF_WEIGHTS[args.elf_weights].get("hidden_scale", 1.0) if args.model == "elf" else 1.0
+    extract_queries(run, labels, prompts, out_paths, embedding, base_meta, run_batch=run_batch,
+                    batch_size=args.batch_size, hidden_scale=scale)
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model", choices=["t5", "elf"], required=True)
+    p.add_argument("--model", choices=["t5", "elf", "diffuseq"], required=True)
     p.add_argument("--dataset", choices=DATASET_NAMES, default="mrpc")
     p.add_argument("--max-examples", type=int, default=None,
                    help="Default: all (MRPC, CoLA) / first 500 (MNLI), as in the paper; "
@@ -277,7 +356,9 @@ def main(argv=None):
                    help="owt: unconditional ELF-B (default). de-en: WMT14 German->English ELF-B; "
                         "probes the prompt rows, needs --dataset wmt14. xsum: XSum summarization ELF-B; "
                         "prompt rows on the real sampling trajectory, needs --dataset docmix. "
-                        "xsum-random: the same with untrained (randomly initialized) ELF-B weights.")
+                        "xsum-random: the same with untrained (randomly initialized) ELF-B weights. "
+                        "deen / deen-random / deen-bert: the De-En checkpoint on its real sampling trajectory "
+                        "(trained / untrained weights / BERT-small encoder), --dataset multidoc64.")
     p.add_argument("--elf-t", type=float, default=1.0, help="Flow time; 1.0 = clean input (default).")
     p.add_argument("--elf-mode", choices=["denoiser", "decoder"], default="denoiser")
     p.add_argument("--elf-cfg-scale", type=float, default=1.0)
@@ -286,7 +367,14 @@ def main(argv=None):
     p.add_argument("--elf-guidance", type=float, default=1.0,
                    help="CFG on the prompt for the x-prediction fed back as self-conditioning "
                         "(de-en with --elf-self-cond pred; official sampling uses 2).")
-    p.add_argument("--elf-noise-seed", type=int, default=0)
+    p.add_argument("--elf-noise-seed", type=int, default=0, help="Sampling noise seed (ELF and DiffuSeq).")
+    p.add_argument("--diffuseq-weights", choices=["qqp"], default="qqp", help="Official DiffuSeq checkpoint.")
+    p.add_argument("--diffuseq-source", type=Path, default=None, help="DiffuSeq code (default .deps/diffuseq).")
+    p.add_argument("--diffuseq-checkpoints", type=Path, default=None,
+                   help="Folder of the downloaded checkpoints (default .deps/diffuseq-checkpoints).")
+    p.add_argument("--batch-size", type=int, default=50,
+                   help="DiffuSeq: prompts sampled together (upstream decoding uses 50); the states do not "
+                        "depend on it. Other models: one prompt at a time.")
     p.add_argument("--variant", default=None,
                    help="ELF tag that sets all --elf-* options at once, e.g. elf-b_t0.3_cfg3_scpred.")
     p.add_argument("--cache-dir", default=None, help="HuggingFace cache directory.")
@@ -296,6 +384,13 @@ def main(argv=None):
     p.add_argument("--out", type=Path, default=None)
     p.add_argument("--overwrite", action="store_true")
     args = p.parse_args(argv)
+    if args.model == "diffuseq":
+        from tokid.diffuseq import DEFAULT_DIFFUSEQ_CHECKPOINTS, DEFAULT_DIFFUSEQ_SOURCE
+
+        args.diffuseq_source = args.diffuseq_source or DEFAULT_DIFFUSEQ_SOURCE
+        args.diffuseq_checkpoints = args.diffuseq_checkpoints or DEFAULT_DIFFUSEQ_CHECKPOINTS
+        if args.dataset not in MULTIDOC:
+            p.error("DiffuSeq runs on --dataset multidoc64")
     if args.dataset in MULTIDOC:
         return main_multidoc(args, p)
     if args.variant is not None:

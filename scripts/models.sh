@@ -35,8 +35,28 @@ ELF_XSUM_INFERENCE="elf-b-xsum_t0 elf-b-xsum_t0.1 elf-b-xsum_t0.3 elf-b-xsum_t0.
 # selection, so it is not in the list.
 ELF_XSUM_SHARED="elf-b-xsum_share-time elf-b-xsum_share-layer"
 
+# multidoc64 (every prompt 64 tokens): time-independent shared probes of four more models,
+# in this order: DiffuSeq (QQP checkpoint), ELF-B untrained (De-En architecture, pretrained
+# frozen T5-small), ELF-B De-En (trained), ELF-B De-En with BERT-small as prompt encoder.
+# Each runs on its own real sampling trajectory; 7 points each:
+#   ELF:      t0 t0.1 t0.3 t0.5 t0.7 t0.9 decoder
+#   DiffuSeq: t0 t0.1 t0.3 t0.5 t0.7 t0.9 t1     (t = 1 - step / 2000; t1 = the last step)
+# "multidoc64-extract": one extraction job per model (writes all 7 points);
+# "multidoc64-shared": the share-time selection of each model. Run with DATASETS=multidoc64.
+MULTIDOC64_HEADS="diffuseq-qqp elf-b-deen-random elf-b-deen elf-b-deen-bert"
+ELF_POINTS="t0 t0.1 t0.3 t0.5 t0.7 t0.9 decoder"
+DIFFUSEQ_POINTS="t0 t0.1 t0.3 t0.5 t0.7 t0.9 t1"
+
+# trajectory_points head -> the 7 point labels of a trajectory model, in time order
+trajectory_points() {
+  case $1 in
+    diffuseq*) echo "$DIFFUSEQ_POINTS" ;;
+    *) echo "$ELF_POINTS" ;;
+  esac
+}
+
 # expand_models "list" -> the list with the keywords elf-inference / elf-de-en-inference /
-# elf-xsum-inference / elf-xsum-shared replaced
+# elf-xsum-inference / elf-xsum-shared / multidoc64-extract / multidoc64-shared replaced
 expand_models() {
   local out=() m
   for m in $1; do
@@ -52,6 +72,10 @@ expand_models() {
     elif [ "$m" = elf-xsum-shared ]; then
       read -r -a extra <<< "$ELF_XSUM_SHARED"
       out+=("${extra[@]}")
+    elif [ "$m" = multidoc64-extract ] || [ "$m" = multidoc64-shared ]; then
+      local h sfx=_t0
+      [ "$m" = multidoc64-shared ] && sfx=_share-time
+      for h in $MULTIDOC64_HEADS; do out+=("$h$sfx"); done
     else
       out+=("$m")
     fi

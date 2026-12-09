@@ -11,6 +11,8 @@ Section 4 and Appendix B, with BERT replaced by:
 | `elf-b`    | ELF-B (OWT, 105M, `embedded-language-flows/ELF-B-owt-torch`) | 12 | 768 | tokens → T5-small → ELF-B |
 | `elf-b-de-en` | ELF-B (WMT14 De→En, 105M, `embedded-language-flows/ELF-B-de-en-torch`) | 12 | 768 | prompt rows of a conditional ELF |
 | `elf-b-xsum` | ELF-B (XSum summarization, `embedded-language-flows/ELF-B-xsum-torch`) | 12 | 768 | prompt rows on the real sampling trajectory |
+| `elf-b-deen` | ELF-B De-En on its own sampling trajectory (`multidoc64`) | 12 | 768 | prompt rows; also `-random` (untrained) and `-bert` (BERT-small encoder) |
+| `diffuseq-qqp` | DiffuSeq (Gong et al., ICLR 2023), official QQP checkpoint | 12 | 768 | source rows on the real sampling trajectory (`multidoc64`) |
 
 ## Method (as in the paper)
 
@@ -321,6 +323,72 @@ with this architecture keep it? The control runs the same time-independent probe
 * **Cost:** one extraction (as for the trained model), then a share-time selection (same cost
   as the trained one).
 
+### Four more models on 64-token prompts (`multidoc64`, `--share time`)
+
+The time-independent probe (one probe per layer, shared by the 7 points of the sampling
+trajectory) is run on four more models, to see whether the result depends on ELF-B's
+training, on its T5 encoder, or on ELF at all:
+
+| run (`MODELS=multidoc64-shared`, array index) | model | prompt encoder (x_i) |
+|---|---|---|
+| 0 `diffuseq-qqp_share-time` | DiffuSeq, official QQP checkpoint | none: DiffuSeq's own 128-d word embeddings |
+| 1 `elf-b-deen-random_share-time` | ELF-B, De-En architecture, **untrained** (ELF's initializers, seed 0) | T5-small, pretrained, frozen |
+| 2 `elf-b-deen_share-time` | ELF-B De-En (trained) | T5-small, pretrained, frozen |
+| 3 `elf-b-deen-bert_share-time` | ELF-B De-En (trained) | BERT-small, pretrained, frozen |
+
+* **Data: `multidoc64`.** ELF-B De-En takes prompts of at most 64 tokens and DiffuSeq a source
+  of at most ~64 of its 128 rows, so `multidoc` (64-512 tokens) does not fit. `multidoc64` is
+  `multidoc` with every prompt 64 tokens long: the same 17 sources, OOD sources, splits and
+  rules (3,098 documents). A document is kept only if it has 64 tokens under both the T5 and the
+  BERT tokenizer, so **all four models see the same documents** (and the same splits). T5:
+  63 tokens + `</s>`, queries = all 63 text tokens (195k); BERT (DiffuSeq, BERT-small, same
+  uncased WordPiece vocabulary): `[CLS]` + 62 tokens + `[SEP]`, queries = all 62 text tokens
+  (192k). The prompts are English, also for the German-to-English model (a fixed choice: same
+  texts for every model).
+* **ELF-B De-En** (`--elf-weights deen`) runs exactly like the XSum model above: the real
+  upstream sampling trajectory (`cond_sampling_configs.yml`: 64-step logit-normal ODE, CFG 2,
+  self-conditioning on the previous guided x-prediction, final decoder step), 128 rows
+  `[prompt | generated]`, no reference target, 7 points t0, t0.1 ... t0.9, decoder.
+* **Untrained ELF-B** (`deen-random`): the De-En architecture with ELF's own initializers, like
+  `xsum-random` above (zero output head, so the generated rows shrink to 0); same T5-small,
+  prompts, noise and sampler. `random_vs_trained` compares it with `elf-b-deen`.
+* **ELF-B De-En with BERT** (`deen-bert`): the prompt latent is made by BERT-small
+  (`google/bert_uncased_L-4_H-512_A-8`, 4 layers, 512-d like T5-small's output, so no
+  projection) instead of T5-small; ELF-B keeps its trained weights. ELF-B was trained on
+  T5-small latents, so the BERT output is mapped per dimension d to T5-small's statistics,
+  `(h_d - mean_bert_d) / std_bert_d * std_t5_d + mean_t5_d`, before ELF's own `/0.2`. The
+  statistics are computed on every token of the **dev** prompts (never the test prompts), with
+  BERT and T5 each encoding the prompt alone (as ELF's prompt rows are), and stored in the
+  features' meta (`calibration`). x_i is BERT's WordPiece embedding (512-d), and the
+  vocabulary-wide test uses BERT's 30,522 rows.
+* **DiffuSeq** (`--model diffuseq`, `tokid/diffuseq.py`): the official code at a pinned commit
+  (`.deps/diffuseq`) and the official QQP checkpoint (EMA, step 50k; Google Drive, SHA-256
+  checked, `.deps/diffuseq-checkpoints`). DiffuSeq denoises `[CLS] source [SEP] [SEP] target pad`
+  (128 rows) in its learned 128-d word-embedding space with a 12-layer BERT-base transformer and
+  keeps the source rows clean, like ELF's prompt rows. Sampling is upstream decoding
+  (`sample_seq2seq.py` with `run_decode.py` defaults): all 2000 ancestral steps, the x_0
+  prediction rounded to the nearest word embedding at every step, target rows from N(0, 1)
+  noise, no reference target. x_i = DiffuSeq's word embedding (128-d), hidden[0] = the rows
+  entering block 1 (up-projection + position + time embedding, LayerNorm), hidden[l] = block l.
+  Points, with DiffuSeq time t = 1 - step/2000 (t = 1 clean, as in ELF): `t0` = first step
+  (2000 → 1999), `t0.1 ... t0.9` = the step at 2000·(1 - t) (1800, 1400, 1000, 600, 200), `t1` =
+  last step (step 0). The noise is seeded per prompt, so 50 prompts are sampled at once with the
+  same states as one by one (`tests/test_new_models.py` also checks the sampler against upstream
+  `p_sample_loop` exactly).
+* **float16 range:** ELF-B De-En's states reach |h| ≈ 3·10^5 (above float16's 65504), so the
+  three ELF-B De-En models store their query features divided by `hidden_scale` = 2^6 (meta
+  `hidden_scale`; one constant for every point and layer, so float16 keeps its relative precision
+  and a shared probe sees a single fixed rescaling of all its cells).
+* **Output:** `results/<run>_multidoc64[_vocab]/`, `figures/<run>_multidoc64[_vocab]/`, and
+  `STAGE=compare` writes `figures/compare_share-time_multidoc64[_vocab]/` (`compare_layers`: rate
+  per layer of the four models, mean over the 7 points with a min..max band, + `summary.md`).
+  No per-point (dedicated) runs exist for these models, so the shared-vs-dedicated tables are
+  empty. There is no `g = identity` baseline (x_i and the states have different widths).
+* **Cost:** extraction ~1 GPU-hour per ELF model (3,098 prompts x ~130 ELF calls of 128 rows);
+  DiffuSeq ~3-6 GPU-hours (2000 BERT-base calls per batch of 50 prompts). Selection: like
+  `elf-b-xsum_share-time` (the same number of queries, 13 layers x 7 points of 768-d states,
+  ~26 GiB float16, hence 2 GPUs).
+
 Implementation notes:
 * The G layers of a model are trained together as G independent probes: parameters have a
   leading layer dimension, the loss is the sum of per-layer losses, and early stopping and
@@ -400,6 +468,18 @@ OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-b-xsum-random_share-time DATASETS=mult
   sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0 \
     --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 
+#    four more models on 64-token prompts (multidoc64), time-independent probes only
+#    (0=diffuseq-qqp, 1=elf-b-deen-random, 2=elf-b-deen, 3=elf-b-deen-bert): extraction (1 GPU each),
+#    then the share-time selections (2 GPUs each, as above), then the comparison figure:
+jid=$(MODELS=multidoc64-extract DATASETS=multidoc64 STAGE=extract sbatch --parsable --array=0-3 \
+  --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch)
+OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=multidoc64-shared DATASETS=multidoc64 STAGE=select \
+  sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0-3 \
+    --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
+#    (drop OBJECTIVE=vocab for the paper's objective); when they are done, all figures including
+#    the comparison of the four (figures/compare_share-time_multidoc64[_vocab]/):
+srun --mem=8G --cpus-per-task=2 --time=00:30:00 bash slurm/plots.sh
+
 # 3. monitor
 squeue --me
 tail -f logs/tokid_<jobid>_2.out
@@ -425,6 +505,11 @@ tail -f logs/tokid_<jobid>_2.out
 * Figures are made automatically at the end of each job. To (re)generate all of them:
   `srun --mem=8G --cpus-per-task=2 --time=00:30:00 bash slurm/plots.sh`. Then copy them
   to your laptop: `rsync -av <user>@<front-end>:<repo>/figures ./`.
+
+DiffuSeq's checkpoint is only on Google Drive: `slurm/setup.sh` runs `scripts/prepare_diffuseq.py`
+(code at a pinned commit + checkpoint with `gdown`, SHA-256 checked). If setup already ran before
+the `multidoc64` models existed, run `slurm/setup.sh` again on the front-end node (it needs
+internet and only adds what is missing).
 
 The first run downloads T5-small/base, the two ELF-B checkpoints (~0.8 GB each), GLUE and
 the WMT14 De-En validation set from the Hugging Face Hub. If setup already ran before the
@@ -483,7 +568,8 @@ python -m tokid.plots --pipeline results/t5-small_mrpc results/elf-b_mrpc --out 
 
 ```
 tokid/data.py         GLUE dev sets and text formatting
-tokid/models.py       T5 / ELF-B hidden-state extractors
+tokid/models.py       T5 / ELF-B hidden-state extractors (+ BERT-small prompt encoder)
+tokid/diffuseq.py     DiffuSeq source rows on its sampling trajectory
 tokid/extract.py      CLI: features
 tokid/selection.py    CLI: model selection of g_l with a locked test set (multidoc)
 tokid/splits.py       sentence-level 70/15/15 folds
@@ -492,6 +578,6 @@ tokid/identify.py     within-sentence nearest-neighbour identification
 tokid/experiments.py  CLI: identity / hidden2hidden / neighbours
 tokid/plots.py        CLI: figures + summary tables
 tokid/prefetch.py     CLI: download all models/datasets once
-scripts/prepare_elf.py, scripts/run_all.sh, scripts/models.sh (ELF variants)
+scripts/prepare_elf.py, scripts/prepare_diffuseq.py, scripts/run_all.sh, scripts/models.sh (ELF variants)
 slurm/common.sh, slurm/setup.sh, slurm/run.sbatch   AAU AI-LAB / AI Cloud
 ```

@@ -20,7 +20,10 @@ ELF De-En (conditional, ``ELFCondExtractor``): the sequence is [prompt | target 
       (128 rows), as in upstream conditional generation. Only the *prompt* rows are
       returned: ``tokens`` = T5 embeddings of the prompt ids, ``hidden[l]`` = prompt rows.
 ELF XSum (conditional, ``ELFTrajectoryExtractor``): prompt rows read during an actual
-      upstream sampling run from noise (no reference target needed).
+      upstream sampling run from noise (no reference target needed). The De-En checkpoint
+      runs the same way on its own sampling trajectory (``--elf-weights deen``), also with
+      untrained weights (``deen-random``) and with BERT-small in place of T5-small as the
+      prompt encoder (``deen-bert``, ``BertLatent``).
 """
 
 from dataclasses import dataclass, asdict
@@ -55,6 +58,18 @@ ELF_WEIGHTS = {
 # embeddings), same prompts, noise and sampler as "xsum". The checkpoint is only read to
 # check that the random model has exactly its parameter names and shapes.
 ELF_WEIGHTS["xsum-random"] = {**ELF_WEIGHTS["xsum"], "random_init": True}
+# The De-En checkpoint on its own real sampling trajectory (cond_sampling_configs.yml: the same
+# 64-step ODE, CFG 2, self-cond. CFG 1 as XSum), prompts <= 64 tokens, no reference target.
+# Its residual stream is large (|h| up to ~3.3e5 on multidoc64 prompts, above float16's 65504), so
+# the query features are stored divided by hidden_scale = 2^6 (tokid.extract.extract_queries; one
+# constant for every point and layer, so float16 keeps its relative precision).
+ELF_WEIGHTS["deen"] = {**ELF_WEIGHTS["de-en"], "trajectory": True, "hidden_scale": 64.0}
+# ... with untrained ELF-B weights (De-En architecture, same pretrained frozen T5-small) ...
+ELF_WEIGHTS["deen-random"] = {**ELF_WEIGHTS["deen"], "random_init": True}
+# ... and with BERT-small (512-d, BertLatent) as the prompt encoder instead of T5-small. ELF-B
+# was trained on T5-small latents, so the BERT output is mapped per dimension to the mean and
+# standard deviation of T5-small's output (statistics of the dev prompts, set_calibration).
+ELF_WEIGHTS["deen-bert"] = {**ELF_WEIGHTS["deen"], "encoder": "bert-small"}
 RANDOM_INIT_SEED = 0
 # Flow times at which the trajectory extractor can read states. They are always inserted
 # into the sampling schedule, so every variant follows the very same trajectory.
@@ -62,6 +77,9 @@ PROBE_TIMES = (0.1, 0.3, 0.5, 0.7, 0.9)
 ELF_REPO, ELF_REVISION, ELF_FILENAME = (ELF_WEIGHTS["owt"][k] for k in ("repo", "revision", "filename"))
 ELF_ENCODER = "google-t5/t5-small"
 T5_REVISIONS = {"google-t5/t5-small": "df1b051c49625cf57a3d0d8d3863ed4d13564fe4"}
+# BERT-small (Turc et al., 2019; 4 layers, 512-d like T5-small's output), pinned. Its WordPiece
+# vocabulary is bert-base-uncased's (tokid.data.BERT_TOKENIZER), checked when loading.
+BERT_SMALL = ("google/bert_uncased_L-4_H-512_A-8", "606e4d55252882ac25ba1f1d1a182075830f5a90")
 
 
 # --------------------------------------------------------------------------- T5
@@ -92,6 +110,71 @@ def load_t5(name: str, cache_dir=None, local_files_only=False, device="cpu"):
     meta = {"model": name, "revision": encoder.config._commit_hash, "num_layers": encoder.config.num_layers,
             "d_model": encoder.config.d_model}
     return T5Extractor(encoder), tokenizer, meta
+
+
+class BertLatent(nn.Module):
+    """BERT-small as ELF's prompt encoder, in place of T5-small.
+
+    ``prompt_latent(ids)`` = BERT's last hidden state of the prompt alone (as T5 gives ELF's
+    prompt rows: they attend only to the prompt), mapped per dimension d to T5's statistics:
+    (h_d - mean_bert_d) / std_bert_d * std_t5_d + mean_t5_d. ELF then applies its own
+    (h - 0) / 0.2. The statistics come from ``set_calibration`` (tokid.extract computes
+    them on the dev prompts, never the test ones). ``get_input_embeddings()`` is BERT's
+    word-embedding table: x_i = the WordPiece embedding of token i."""
+
+    def __init__(self, bert):
+        super().__init__()
+        self.bert = bert.eval().requires_grad_(False)
+        self.config = bert.config
+        d = bert.config.hidden_size
+        for k in ("bert_mean", "bert_std", "t5_mean", "t5_std"):
+            self.register_buffer(k, torch.full((d,), float("nan")))
+
+    def get_input_embeddings(self):
+        return self.bert.get_input_embeddings()
+
+    def set_calibration(self, stats: dict):
+        for k, v in stats.items():
+            getattr(self, k).copy_(torch.as_tensor(v, dtype=torch.float32))
+
+    @property
+    def calibrated(self):
+        return bool(torch.isfinite(self.bert_mean).all())
+
+    def raw(self, ids: torch.Tensor) -> torch.Tensor:
+        """ids (n,) -> BERT's last hidden state (n, d), no calibration."""
+        ids = ids.to(self.bert_mean.device)[None]
+        return self.bert(input_ids=ids, attention_mask=torch.ones_like(ids)).last_hidden_state[0]
+
+    def prompt_latent(self, ids: torch.Tensor) -> torch.Tensor:
+        if not self.calibrated:
+            raise RuntimeError("BERT latent not calibrated to T5 (set_calibration)")
+        return (self.raw(ids) - self.bert_mean) / self.bert_std * self.t5_std + self.t5_mean
+
+
+def load_bert_small(cache_dir=None, local_files_only=False):
+    """BertModel of BERT-small (no pooler), read with torch.load(weights_only=True): the repo
+    has no safetensors, and this does not depend on transformers' .bin loading rules."""
+    from huggingface_hub import hf_hub_download
+    from transformers import BertConfig, BertModel
+
+    kw = dict(revision=BERT_SMALL[1], cache_dir=cache_dir, local_files_only=local_files_only)
+    config = BertConfig.from_json_file(hf_hub_download(BERT_SMALL[0], "config.json", **kw))
+    model = BertModel(config, add_pooling_layer=False)
+    state = torch.load(hf_hub_download(BERT_SMALL[0], "pytorch_model.bin", **kw), map_location="cpu",
+                       weights_only=True)
+    renamed = {}
+    for k, v in state.items():
+        if not k.startswith("bert.") or k.startswith("bert.pooler."):
+            continue  # pre-training heads (cls.*) and the pooler are not part of the encoder
+        k = k.removeprefix("bert.").replace("LayerNorm.gamma", "LayerNorm.weight").replace("LayerNorm.beta",
+                                                                                            "LayerNorm.bias")
+        renamed[k] = v
+    missing, unexpected = model.load_state_dict(renamed, strict=False)
+    if unexpected or any(m != "embeddings.position_ids" for m in missing):
+        raise ValueError(f"BERT-small checkpoint mismatch: missing {missing}, unexpected {unexpected}")
+    vocab = Path(hf_hub_download(BERT_SMALL[0], "vocab.txt", **kw)).read_text(encoding="utf-8").splitlines()
+    return model.eval(), vocab
 
 
 # -------------------------------------------------------------------------- ELF
@@ -422,7 +505,13 @@ class ELFTrajectoryExtractor:
         is_cond = torch.arange(S, device=dev) < n
         enc_mask = (is_cond[:, None] & is_cond[None, :]) | (~is_cond[:, None] & is_cond[None, :])
         tokens = self.encoder.get_input_embeddings()(ids.to(dev))
-        x0 = encode_masked(self.encoder, seq, enc_mask[None].float())
+        if isinstance(self.encoder, BertLatent):
+            # Only the prompt rows of x0 are ever used (cond_seq = x0 * mask): they are the
+            # prompt encoded alone, as with T5's masks.
+            x0 = torch.zeros(1, S, self.encoder.config.hidden_size, device=dev)
+            x0[0, :n] = self.encoder.prompt_latent(ids)
+        else:
+            x0 = encode_masked(self.encoder, seq, enc_mask[None].float())
         x0 = (x0 - obs.latent_mean) / obs.latent_std
         m = is_cond[None].float()                               # cond_seq_mask (1, S)
         cond_seq = x0 * m[..., None]
@@ -483,9 +572,21 @@ def load_elf(source=DEFAULT_ELF_SOURCE, observation=ELFObservation(), cache_dir=
 
     spec = ELF_WEIGHTS[weights]
     module = import_elf(source)
-    kw = dict(revision=T5_REVISIONS[ELF_ENCODER], cache_dir=cache_dir, local_files_only=local_files_only)
-    tokenizer = AutoTokenizer.from_pretrained(ELF_ENCODER, **kw)
-    encoder = T5EncoderModel.from_pretrained(ELF_ENCODER, use_safetensors=True, **kw)
+    bert = spec.get("encoder", "t5-small") == "bert-small"
+    if bert:
+        from tokid.data import load_bert_tokenizer
+
+        model, vocab = load_bert_small(cache_dir, local_files_only)
+        tokenizer = load_bert_tokenizer(cache_dir)
+        if [t for t, _ in sorted(tokenizer.get_vocab().items(), key=lambda kv: kv[1])] != vocab:
+            raise ValueError("BERT-small's vocabulary differs from the bert-base-uncased tokenizer")
+        encoder = BertLatent(model)
+        if model.config.hidden_size != 512:
+            raise ValueError("ELF-B expects a 512-d prompt latent")
+    else:
+        kw = dict(revision=T5_REVISIONS[ELF_ENCODER], cache_dir=cache_dir, local_files_only=local_files_only)
+        tokenizer = AutoTokenizer.from_pretrained(ELF_ENCODER, **kw)
+        encoder = T5EncoderModel.from_pretrained(ELF_ENCODER, use_safetensors=True, **kw)
     official = checkpoint is None
     if official:
         checkpoint = hf_hub_download(spec["repo"], spec["filename"], revision=spec["revision"], cache_dir=cache_dir,
@@ -516,7 +617,8 @@ def load_elf(source=DEFAULT_ELF_SOURCE, observation=ELFObservation(), cache_dir=
         "elf_repo": spec["repo"] if official else None,
         "elf_revision": spec["revision"] if official else None, "checkpoint": str(checkpoint),
         "checkpoint_step": int(step) if step is not None else None, "weights_key": key,
-        "encoder": ELF_ENCODER, "encoder_revision": encoder.config._commit_hash,
+        "encoder": BERT_SMALL[0] if bert else ELF_ENCODER,
+        "encoder_revision": BERT_SMALL[1] if bert else encoder.config._commit_hash,
         "num_layers": len(elf.blocks), "d_model": elf.hidden_size, "observation": asdict(observation),
         "init": "random" if random_init else "trained",
     }
@@ -524,8 +626,10 @@ def load_elf(source=DEFAULT_ELF_SOURCE, observation=ELFObservation(), cache_dir=
         meta.update(weights_key=None, init_seed=RANDOM_INIT_SEED,
                     init_note="upstream ELF initializers (untrained); checkpoint used only for the shapes")
     if spec.get("trajectory"):
+        # pad rows: T5's </s> as upstream (train_*_ELF-B.yml); BERT: [PAD]. Their latent is never
+        # used on the trajectory (they start as noise), only the prompt rows are.
         extractor = ELFTrajectoryExtractor(encoder, elf, observation, spec["max_length"], spec["max_input_length"],
-                                           pad_id=tokenizer.eos_token_id)
+                                           pad_id=tokenizer.pad_token_id if bert else tokenizer.eos_token_id)
         meta.update(rows="prompt", max_length=spec["max_length"], max_input_length=spec["max_input_length"],
                     trajectory=dict(sampler="ode", num_steps=extractor.num_steps, guidance=extractor.guidance,
                                     self_cond_cfg=observation.cfg_scale, time_schedule="logit_normal",
