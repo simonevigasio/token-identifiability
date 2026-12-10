@@ -102,6 +102,9 @@ else
 fi
 DATASETS=${DATASETS:-mrpc}
 export DEVICE=${DEVICE:-cuda}
+# Large blocks (e.g. Cola DLM's DiT, 25 x 2048-d states) fragment the CUDA cache; expandable
+# segments let freed memory be reused. Changes no result.
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export FOLDS=${FOLDS:-10}
 export EXTRA=${EXTRA:-}
 export STAGE=${STAGE:-all} SEL_EXTRA=${SEL_EXTRA:-} OBJECTIVE=${OBJECTIVE:-prompt}   # multidoc (scripts/run_all.sh)

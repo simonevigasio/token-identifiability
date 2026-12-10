@@ -301,6 +301,23 @@ def test_shared_standardization_pools_the_cells(tmp_path):
     torch.testing.assert_close(model.mean[0, 0], pooled.mean(0).float())
 
 
+def test_standardization_blocks_fit_the_memory_budget(tmp_path, monkeypatch):
+    """Earlier models keep 16384-query blocks; Cola DLM's DiT (25 x 2048) uses 4096; the statistics
+    do not depend on the block size."""
+    assert selection.standardize_step(13, 768) == 16384 and selection.standardize_step(5, 1536) == 16384
+    assert selection.standardize_step(25, 2048) == 4096
+    paths = write_variants(tmp_path)
+    feats = selection.load_cells(paths, torch.device("cpu"))
+    data = selection.QueryData(feats, torch.device("cpu"), selection.probe_cells("none", 2, 4))
+    tr = data.queries(range(12))
+    cfg = {"arch": "linear", "depth": 0, "width": 0, "dropout": 0.0, "standardize": True}
+    big = selection.build_probe(cfg, data, tr, seed=0)
+    monkeypatch.setattr(selection, "standardize_step", lambda probes, dim: 3)
+    small = selection.build_probe(cfg, data, tr, seed=0)
+    torch.testing.assert_close(small.mean, big.mean)
+    torch.testing.assert_close(small.inv_std, big.inv_std)
+
+
 def test_shared_probes_are_independent_of_each_other(tmp_path):
     """share=layer: the probe of point t0 must not depend on the states of point t1."""
     (tmp_path / "a").mkdir()

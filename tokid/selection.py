@@ -461,6 +461,20 @@ def metric_of(cfg):
     return "l2" if cfg["loss"] == "l2" else "cos"
 
 
+STANDARDIZE_BYTES = 1 << 31   # float64 block of the standardization statistics (2 GiB)
+
+
+def standardize_step(probes, dim, budget=STANDARDIZE_BYTES):
+    """Queries per block of build_probe's statistics: 16384, halved while the (P, block, d)
+    float64 block exceeds ``budget``. 16384 for every model up to 13 x 768 and 5 x 1536 (the
+    sums, and so the probes, are those of the earlier runs); 4096 for Cola DLM's DiT (25 x 2048),
+    where 16384 needed 6.25 GiB at once."""
+    step = 16384
+    while step > 256 and probes * step * dim * 8 > budget:
+        step //= 2
+    return step
+
+
 def build_probe(cfg, data, train_idx, seed):
     """The P probes of a configuration. Input standardization uses each probe's own
     training data: all (query, cell) pairs of its cells (a shared probe gets pooled
@@ -469,9 +483,10 @@ def build_probe(cfg, data, train_idx, seed):
     if cfg["standardize"]:
         s1 = torch.zeros(data.probes, data.x.shape[-1], dtype=torch.float64, device=data.device)
         s2 = torch.zeros_like(s1)
+        step = standardize_step(data.probes, data.x.shape[-1])
         for k in range(data.share_k):
-            for i in range(0, train_idx.numel(), 16384):
-                x = data.inputs(k, train_idx[i:i + 16384]).double()
+            for i in range(0, train_idx.numel(), step):
+                x = data.inputs(k, train_idx[i:i + step]).double()
                 s1 += x.sum(1)
                 s2 += (x * x).sum(1)
         n = data.share_k * train_idx.numel()
