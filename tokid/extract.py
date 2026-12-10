@@ -254,7 +254,7 @@ def calibrate_bert(encoder, dataset, prompts, device, cache_dir=None, local_file
 
 def main_multidoc(args, p):
     """--dataset multidoc / multidoc64: query positions only; trajectory models (ELF XSum /
-    De-En, DiffuSeq): all points of the sampling trajectory at once."""
+    De-En, DiffuSeq, ELF-R): all points of the sampling trajectory at once."""
     from tokid.models import BertLatent, ELFTrajectoryExtractor
 
     if args.no_eos or args.max_examples or args.out is not None:
@@ -269,7 +269,7 @@ def main_multidoc(args, p):
         if args.variant is not None or any(getattr(args, k) != v for k, v in ELF_DEFAULTS.items() if k != "elf_weights"):
             p.error("multidoc with ELF writes all trajectory points (t = 0, 0.1 ... 0.9, decoder) in one run; "
                     "no --variant / --elf-* options")
-    if args.model in ("diffuseq", "cola") and args.dataset != "multidoc64":
+    if args.model in ("diffuseq", "cola", "elfr") and args.dataset != "multidoc64":
         p.error(f"{args.model} runs on the multidoc64 documents: --dataset multidoc64")
     device = resolve_device(args.device)
     torch.set_grad_enabled(False)
@@ -289,6 +289,15 @@ def main_multidoc(args, p):
         labels = extractor.all_points()                       # "vae", "dit"
         tags = {l: f"{COLA_HEAD}-{l}" for l in labels}
         run, embedding_of = extractor.run_points, extractor.vae.encoder.wte
+    elif args.model == "elfr":
+        from tokid.elfr import ELFR_HEADS, load_elfr
+
+        extractor, tokenizer, meta = load_elfr(args.elfr_weights, args.elfr_source, device, args.cache_dir,
+                                               args.local_files_only, args.elf_noise_seed)
+        labels = extractor.all_points()
+        tags = {l: f"{ELFR_HEADS[args.elfr_weights]}_{l}" for l in labels}
+        # Qwen3's input embeddings, restricted to the 151,669 tokenizer entries
+        run, embedding_of = extractor.run_points, extractor.embedding
     elif args.model == "diffuseq":
         from tokid.diffuseq import DIFFUSEQ_HEADS, load_diffuseq
 
@@ -334,7 +343,7 @@ def main_multidoc(args, p):
         m = {**meta, "tag": tags[label], "dataset": args.dataset, "add_eos": True, "rows": "prompt",
              "domain_names": list(spec.sources), "ood_domains": list(spec.ood), "lengths": list(spec.lengths),
              "queries_per_doc": spec.queries_per_doc, "tokenizer": tokenizer_kind(tokenizer)}
-        if args.model == "elf":
+        if args.model in ("elf", "elfr"):
             m["observation"] = {**m["observation"], "t": 1.0 if label == "decoder" else float(label[1:]),
                                 "mode": "decoder" if label == "decoder" else "denoiser"}
         if args.model == "diffuseq":
@@ -358,7 +367,7 @@ def main_multidoc(args, p):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model", choices=["t5", "elf", "diffuseq", "cola"], required=True)
+    p.add_argument("--model", choices=["t5", "elf", "diffuseq", "cola", "elfr"], required=True)
     p.add_argument("--dataset", choices=DATASET_NAMES, default="mrpc")
     p.add_argument("--max-examples", type=int, default=None,
                    help="Default: all (MRPC, CoLA) / first 500 (MNLI), as in the paper; "
@@ -390,6 +399,10 @@ def main(argv=None):
     p.add_argument("--diffuseq-checkpoints", type=Path, default=None,
                    help="Folder of the downloaded checkpoints (default .deps/diffuseq-checkpoints).")
     p.add_argument("--cola-source", type=Path, default=None, help="Cola DLM code (default .deps/cola-dlm).")
+    p.add_argument("--elfr-weights", choices=["reg", "baseline"], default="reg",
+                   help="ELF-R GSM8K checkpoint: reg = ELF-REG-B (REPA + REG, head elf-r-b), baseline = the same "
+                        "ELF-B without them (elf-r-b-baseline).")
+    p.add_argument("--elfr-source", type=Path, default=None, help="ELF-R (ELF-REG) code (default .deps/elf-reg).")
     p.add_argument("--batch-size", type=int, default=50,
                    help="DiffuSeq: prompts sampled together (upstream decoding uses 50); the states do not "
                         "depend on it. Other models: one prompt at a time.")
@@ -415,6 +428,12 @@ def main(argv=None):
         args.cola_source = args.cola_source or DEFAULT_COLA_SOURCE
         if args.dataset not in MULTIDOC:
             p.error("Cola DLM runs on --dataset multidoc64")
+    if args.model == "elfr":
+        from tokid.elfr import DEFAULT_ELFR_SOURCE
+
+        args.elfr_source = args.elfr_source or DEFAULT_ELFR_SOURCE
+        if args.dataset not in MULTIDOC:
+            p.error("ELF-R runs on --dataset multidoc64")
     if args.dataset in MULTIDOC:
         return main_multidoc(args, p)
     if args.variant is not None:

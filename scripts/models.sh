@@ -53,6 +53,13 @@ DIFFUSEQ_POINTS="t0 t0.1 t0.3 t0.5 t0.7 t0.9 t1"
 # extraction writes both (MODELS=cola-dlm-dit STAGE=extract).
 COLA_DLM_RUNS="cola-dlm-vae cola-dlm-dit"
 
+# "elf-r": ELF-R (ELF-REG, tokid.elfr) on the multidoc64 documents re-tokenized with Qwen3, the
+# same 7 trajectory points as ELF (its own GSM8K sampler: 64-step ODE, CFG 1, self-cond. CFG 3),
+# time-independent shared probes. Two GSM8K checkpoints of ELF-B size with a Qwen3-0.6B-Base
+# prompt encoder: elf-r-b (REPA + REG) and elf-r-b-baseline (neither). "elf-r-extract": one
+# extraction job per checkpoint (all 7 points); "elf-r": the share-time selections.
+ELF_R_HEADS="elf-r-b elf-r-b-baseline"
+
 # trajectory_points head -> the 7 point labels of a trajectory model, in time order
 trajectory_points() {
   case $1 in
@@ -62,7 +69,8 @@ trajectory_points() {
 }
 
 # expand_models "list" -> the list with the keywords elf-inference / elf-de-en-inference /
-# elf-xsum-inference / elf-xsum-shared / multidoc64-extract / multidoc64-shared / cola-dlm replaced
+# elf-xsum-inference / elf-xsum-shared / multidoc64-extract / multidoc64-shared / cola-dlm /
+# elf-r-extract / elf-r replaced
 expand_models() {
   local out=() m
   for m in $1; do
@@ -81,6 +89,10 @@ expand_models() {
     elif [ "$m" = cola-dlm ]; then
       read -r -a extra <<< "$COLA_DLM_RUNS"
       out+=("${extra[@]}")
+    elif [ "$m" = elf-r-extract ] || [ "$m" = elf-r ]; then
+      local h sfx=_t0
+      [ "$m" = elf-r ] && sfx=_share-time
+      for h in $ELF_R_HEADS; do out+=("$h$sfx"); done
     elif [ "$m" = multidoc64-extract ] || [ "$m" = multidoc64-shared ]; then
       local h sfx=_t0
       [ "$m" = multidoc64-shared ] && sfx=_share-time

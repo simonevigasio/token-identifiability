@@ -8,6 +8,8 @@ nodes never need network access.
 
 elf-b-deen-bert: BERT-small (google/bert_uncased_L-4_H-512_A-8) + the De-En checkpoint.
 cola-dlm: Cola DLM checkpoint (~9 GB) + OLMo tokenizer; needs scripts/prepare_cola.py (code).
+elf-r-b: both ELF-R GSM8K checkpoints (REPA+REG and baseline, ~7.7 GB) + Qwen3-0.6B-Base and the
+Qwen3 tokenizer; needs scripts/prepare_elfr.py (code) and transformers >= 4.51.
 diffuseq-qqp: only checks the files of scripts/prepare_diffuseq.py (Google Drive download) and
 loads the bert-base-uncased tokenizer; run that script first.
 """
@@ -21,7 +23,8 @@ from tokid.models import DEFAULT_ELF_SOURCE, ELF_WEIGHTS, ELFObservation, load_e
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    models = ["t5-small", "t5-base", "elf-b", "elf-b-de-en", "elf-b-xsum", "elf-b-deen-bert", "diffuseq-qqp", "cola-dlm"]
+    models = ["t5-small", "t5-base", "elf-b", "elf-b-de-en", "elf-b-xsum", "elf-b-deen-bert", "diffuseq-qqp", "cola-dlm",
+              "elf-r-b"]
     p.add_argument("--models", nargs="+", default=models, choices=models)
     p.add_argument("--datasets", nargs="+", choices=DATASET_NAMES, default=DATASET_NAMES)
     p.add_argument("--elf-source", type=Path, default=DEFAULT_ELF_SOURCE)
@@ -40,6 +43,17 @@ def main(argv=None):
             if "multidoc64" in args.datasets:
                 load_multidoc("multidoc64", tok, args.cache_dir)
             print(f"[prefetch] {meta['model']} @ {meta['revision']}")
+            continue
+        if model == "elf-r-b":
+            from tokid.data import load_multidoc
+            from tokid.elfr import ELFR_WEIGHTS, load_elfr
+
+            for weights in ELFR_WEIGHTS:
+                _, tok, meta = load_elfr(weights, cache_dir=args.cache_dir)
+                print(f"[prefetch] {meta['model']}: {meta['checkpoint']} (epoch {meta['checkpoint_epoch']}) "
+                      f"+ {meta['encoder']}")
+            if "multidoc64" in args.datasets:
+                load_multidoc("multidoc64", tok, args.cache_dir)
             continue
         if model == "diffuseq-qqp":
             from tokid.diffuseq import load_diffuseq

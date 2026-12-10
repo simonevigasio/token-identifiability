@@ -26,12 +26,17 @@
 #                             (time-independent shared probes on 64-token prompts for DiffuSeq-QQP,
 #                              untrained ELF-B (De-En shape), ELF-B De-En and ELF-B De-En with a
 #                              BERT-small encoder; see scripts/models.sh. Then
-#                              STAGE=compare: one figure comparing the four, figures/compare_share-time_multidoc64)
+#                              STAGE=compare: one figure comparing them and ELF-R (below), runs not
+#                              finished yet are skipped; figures/compare_share-time_multidoc64)
 #   MODELS=cola-dlm-dit STAGE=extract bash scripts/run_all.sh multidoc64, then
 #   MODELS=cola-dlm STAGE=select bash scripts/run_all.sh multidoc64
 #                             (Cola DLM, same documents re-tokenized with OLMo: per-layer probes of
 #                              the Text VAE encoder (cola-dlm-vae) and of the DiT (cola-dlm-dit) on the
 #                              clean prompt prefix; one extraction writes both)
+#   MODELS=elf-r-extract STAGE=extract bash scripts/run_all.sh multidoc64, then
+#   MODELS=elf-r STAGE=select bash scripts/run_all.sh multidoc64
+#                             (ELF-R GSM8K checkpoints, REPA+REG (elf-r-b) and baseline (elf-r-b-baseline),
+#                              same documents re-tokenized with Qwen3: time-independent shared probes)
 #   MODELS="elf-xsum-shared" bash scripts/run_all.sh multidoc
 #                             (probes shared across the 7 XSum trajectory points or the
 #                              layers: time- and layer-independent; needs the multidoc
@@ -115,7 +120,7 @@ run_multidoc() {  # model dataset: extraction (all trajectory points at once) an
   if [[ $1 == *_share-* ]]; then run_shared "$1" "$ds"; return; fi
   local model=$1 feats=features/${1}_${ds}.pt res=results/${1}_${ds}${SFX} done=features/${1}_${ds}.pt last
   # A trajectory extraction writes all 7 points and finishes with the last one (decoder / t1).
-  if [[ $model == elf-b-xsum* || $model == elf-b-deen* || $model == diffuseq* ]]; then
+  if [[ $model == elf-b-xsum* || $model == elf-b-deen* || $model == diffuseq* || $model == elf-r-* ]]; then
     last=$(trajectory_points "${model%%_*}"); last=${last##* }
     done=features/${model%%_*}_${last}_${ds}.pt
   fi
@@ -140,11 +145,15 @@ run_multidoc() {  # model dataset: extraction (all trajectory points at once) an
       elf-b-deen*) $PY -m tokid.extract --model elf --elf-weights deen --dataset "$ds" --device "$DEVICE" \
                      ${cache[@]+"${cache[@]}"} ;;
       cola-dlm*)   $PY -m tokid.extract --model cola --dataset "$ds" --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
+      elf-r-b-baseline*) $PY -m tokid.extract --model elfr --elfr-weights baseline --dataset "$ds" \
+                     --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
+      elf-r-b*)    $PY -m tokid.extract --model elfr --elfr-weights reg --dataset "$ds" --device "$DEVICE" \
+                     ${cache[@]+"${cache[@]}"} ;;
       diffuseq-qqp*) $PY -m tokid.extract --model diffuseq --diffuseq-weights qqp --dataset "$ds" \
                      --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
       t5-*)        $PY -m tokid.extract --model t5 --t5-name "google-t5/$model" --dataset "$ds" \
                      --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
-      *) echo "$ds runs t5-*, the trajectory models (elf-b-xsum*, elf-b-deen*, diffuseq-qqp) and cola-dlm-*, not $model"
+      *) echo "$ds runs t5-*, the trajectory models (elf-b-xsum*, elf-b-deen*, diffuseq-qqp, elf-r-b*) and cola-dlm-*, not $model"
          exit 1 ;;
     esac
   fi
@@ -161,7 +170,7 @@ run_multidoc() {  # model dataset: extraction (all trajectory points at once) an
 for ds in "${DATASETS[@]}"; do
   if [ "$STAGE" = compare ]; then   # share-time runs of the multidoc64 models, side by side
     runs=()
-    for h in $MULTIDOC64_HEADS; do runs+=("results/${h}_share-time_${ds}${SFX}"); done
+    for h in $MULTIDOC64_HEADS $ELF_R_HEADS; do runs+=("results/${h}_share-time_${ds}${SFX}"); done
     $PY -m tokid.plots --compare "${runs[@]}" --out "figures/compare_share-time_${ds}${SFX}"
     continue
   fi

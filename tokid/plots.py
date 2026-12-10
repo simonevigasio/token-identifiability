@@ -764,6 +764,10 @@ def describe_model(meta):
     m = meta["model"]
     if m.startswith("DiffuSeq"):
         return f"{m}: 12-layer BERT-base denoiser, 128-d word embeddings, 2000-step sampling"
+    if m.startswith("ELF-R"):
+        aux = "REPA + REG" if meta.get("reg") else "no REPA/REG"
+        return (f"{m}: trained weights, {aux}, prompt encoder {meta.get('encoder', '').split('/')[-1]} "
+                f"(layer {meta.get('encoder_layer')}), Qwen3 tokens")
     enc = meta.get("encoder") or ""
     init = "untrained (random) weights" if meta.get("init") == "random" else "trained weights"
     return f"{m}: {init}, prompt encoder {enc.split('/')[-1]}"

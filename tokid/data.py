@@ -255,10 +255,29 @@ def load_olmo_tokenizer(cache_dir=None, local_files_only=False):
                                          local_files_only=local_files_only))
 
 
+# ELF-R (tokid.elfr): the tokenizer of its training data (Qwen3-Embedding-0.6B; 151,669 entries,
+# the base vocabulary of its prompt encoder Qwen3-0.6B-Base). Pinned.
+QWEN3_TOKENIZER = ("Qwen/Qwen3-Embedding-0.6B", "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3")
+
+
+def load_qwen3_tokenizer(cache_dir=None, local_files_only=False):
+    """ELF-R's Qwen3 BPE tokenizer. Its prompts carry no special token (the GSM8K data of ELF-R is
+    tokenized with add_special_tokens=False), so neither do the multidoc64 prompts."""
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(QWEN3_TOKENIZER[0], revision=QWEN3_TOKENIZER[1], cache_dir=cache_dir,
+                                         local_files_only=local_files_only)
+
+
+PLAIN_KINDS = ("olmo", "qwen3")   # prompts = the first L tokens of the document, no special token
+
+
 def tokenizer_kind(tokenizer) -> str:
-    """"olmo" (Cola DLM), "bert" (WordPiece with [CLS]/[SEP]) or "t5"."""
+    """"olmo" (Cola DLM), "qwen3" (ELF-R), "bert" (WordPiece with [CLS]/[SEP]) or "t5"."""
     if getattr(tokenizer, "kind", None) == "olmo":
         return "olmo"
+    if "qwen3" in str(getattr(tokenizer, "name_or_path", "")).lower():
+        return "qwen3"
     return "bert" if getattr(tokenizer, "cls_token_id", None) is not None else "t5"
 
 
@@ -272,14 +291,16 @@ def load_multidoc(name: str = "multidoc", tokenizer=None, cache_dir: str | None 
     tokens + [SEP] (spec must list "bert"); OLMo (Cola DLM) = the first L tokens, no special
     token (spec must list "bert": the same documents, which never choose them; a document
     with fewer OLMo tokens keeps as many as fit in whole blocks of COLA_BLOCK = 16, so that the
-    whole prompt is Cola DLM's clean prefix: 56 of the 3098 multidoc64 prompts are 48 tokens long). Queries are text positions, never a special token."""
+    whole prompt is Cola DLM's clean prefix: 56 of the 3098 multidoc64 prompts are 48 tokens long);
+    Qwen3 (ELF-R) = the first L tokens, no special token, as OLMo (no block constraint).
+    Queries are text positions, never a special token."""
     import numpy as np
     from huggingface_hub import snapshot_download
 
     spec = spec or MULTIDOC[name]
     t5 = load_t5_tokenizer(cache_dir) if tokenizer is None or tokenizer_kind(tokenizer) != "t5" else tokenizer
     kind = "t5" if tokenizer is None else tokenizer_kind(tokenizer)
-    if kind not in spec.tokenizers and not (kind == "olmo" and "bert" in spec.tokenizers):
+    if kind not in spec.tokenizers and not (kind in PLAIN_KINDS and "bert" in spec.tokenizers):
         raise ValueError(f"{name}: documents are not chosen for the {kind} tokenizer (spec.tokenizers = "
                          f"{spec.tokenizers})")
     bert = None
@@ -308,9 +329,10 @@ def load_multidoc(name: str = "multidoc", tokenizer=None, cache_dir: str | None 
                 out = [int(i) for i in ids[:L - 1]] + [eos]
             elif kind == "bert":
                 out = [bert.cls_token_id] + [int(i) for i in b[:L - 2]] + [bert.sep_token_id]
-            else:  # olmo: the same document, its first L tokens, cut to a multiple of Cola DLM's block
-                o = tokenizer(text[:6 * max_len])["input_ids"][:L]
-                out = [int(i) for i in o[:len(o) // COLA_BLOCK * COLA_BLOCK]]
+            else:  # olmo / qwen3: the same document, its first L tokens (OLMo: whole Cola DLM blocks)
+                o = tokenizer(text[:6 * max_len], add_special_tokens=False)["input_ids"][:L]
+                keep = len(o) // COLA_BLOCK * COLA_BLOCK if kind == "olmo" else len(o)
+                out = [int(i) for i in o[:keep]]
             found[source].append({"ids": out, "domain": source, "length": L})
         return sum(need[source].values()) == 0
 
@@ -336,7 +358,7 @@ def load_multidoc(name: str = "multidoc", tokenizer=None, cache_dir: str | None 
         raise ValueError(f"too few documents for {short} (need >= {spec.min_docs})")
     prompts = [p for s in spec.sources for p in found[s]]
     first = 1 if kind == "bert" else 0           # [CLS] is never a query
-    last = 0 if kind == "olmo" else 1            # nor the final </s> / [SEP] (OLMo prompts have none)
+    last = 0 if kind in PLAIN_KINDS else 1       # nor the final </s> / [SEP] (OLMo / Qwen3 prompts have none)
     for i, p in enumerate(prompts):
         n_cand = len(p["ids"]) - last - first
         k = min(spec.queries_per_doc, n_cand)

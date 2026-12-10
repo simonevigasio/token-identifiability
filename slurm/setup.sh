@@ -11,7 +11,8 @@
 # 3. official ELF PyTorch code at the pinned commit -> .deps/elf-pytorch
 # 4. download T5-small, T5-base, ELF-B (OWT, WMT14 De-En, XSum), BERT-small, GLUE, WMT14 and the
 #    docmix / multidoc / multidoc64 prompts (XSum validation + Pile test split, ~0.4 GB) into $HF_HOME;
-#    official DiffuSeq code + QQP checkpoint (Google Drive, ~0.4 GB) -> .deps/diffuseq*
+#    official DiffuSeq code + QQP checkpoint (Google Drive, ~0.4 GB) -> .deps/diffuseq*;
+#    Cola DLM and ELF-R code -> .deps/cola-dlm, .deps/elf-reg; their checkpoints (~9 + 7.7 GB) into $HF_HOME
 # 5. unit tests + GPU check
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
@@ -35,10 +36,12 @@ fi
 in_container python scripts/prepare_diffuseq.py
 # Cola DLM code (pinned); its checkpoint (~9 GB) is downloaded by tokid.prefetch below
 in_container python scripts/prepare_cola.py
+# ELF-R (ELF-REG) code (pinned); its two GSM8K checkpoints (~7.7 GB) come from tokid.prefetch below
+in_container python scripts/prepare_elfr.py
 
 # shellcheck disable=SC2086
 in_container python -m tokid.prefetch --models t5-small t5-base elf-b elf-b-de-en elf-b-xsum elf-b-deen-bert \
-  diffuseq-qqp cola-dlm --datasets $DATASETS
+  diffuseq-qqp cola-dlm elf-r-b --datasets $DATASETS
 in_container python -m pytest -q
 in_container python -c "import torch, transformers; print('torch', torch.__version__, '| transformers', \
 transformers.__version__, '| CUDA available:', torch.cuda.is_available(), \

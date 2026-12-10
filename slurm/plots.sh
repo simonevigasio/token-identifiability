@@ -7,7 +7,7 @@
 # t5-small + elf-b of a dataset   -> figures/pipeline_<dataset>/
 # t5-small + an ELF variant       -> figures/pipeline_<variant>_<dataset>/ (e.g. pipeline_decoder_cfg3_mrpc,
 #                                    pipeline_de-en_t0.3_g2_scpred_wmt14)
-# share-time runs of the multidoc64 models -> figures/compare_share-time_multidoc64[_vocab]/
+# share-time runs of the multidoc64 models and ELF-R -> figures/compare_share-time_multidoc64[_vocab]/
 # Unfinished experiments (only a .partial checkpoint, no .json yet) are skipped.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
@@ -36,10 +36,10 @@ for t5 in results/t5-small_*/; do
       --out "figures/pipeline${name}_$ds"
   done
 done
-source scripts/models.sh   # MULTIDOC64_HEADS
+source scripts/models.sh   # MULTIDOC64_HEADS, ELF_R_HEADS
 for sfx in "" _vocab; do
   runs=()
-  for h in $MULTIDOC64_HEADS; do
+  for h in $MULTIDOC64_HEADS $ELF_R_HEADS; do
     [ -f "results/${h}_share-time_multidoc64${sfx}/selection.json" ] && runs+=("results/${h}_share-time_multidoc64${sfx}")
   done
   if [ ${#runs[@]} -gt 0 ]; then

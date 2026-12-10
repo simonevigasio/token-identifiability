@@ -14,6 +14,7 @@ Section 4 and Appendix B, with BERT replaced by:
 | `elf-b-deen` | ELF-B De-En on its own sampling trajectory (`multidoc64`) | 12 | 768 | prompt rows; also `-random` (untrained) and `-bert` (BERT-small encoder) |
 | `diffuseq-qqp` | DiffuSeq (Gong et al., ICLR 2023), official QQP checkpoint | 12 | 768 | source rows on the real sampling trajectory (`multidoc64`) |
 | `cola-dlm-vae` / `cola-dlm-dit` | Cola DLM (`ByteDance-Seed/Cola-DLM`): Text VAE encoder / block-causal DiT | 4 / 24 | 1536 / 2048 | clean prompt prefix (`multidoc64`, OLMo tokenizer) |
+| `elf-r-b` / `elf-r-b-baseline` | ELF-R (ELF-REG, `zl310/elf-reg`), GSM8K ELF-B with / without REPA + REG | 12 | 768 | prompt rows on the real sampling trajectory (`multidoc64`, Qwen3 tokenizer) |
 
 ## Method (as in the paper)
 
@@ -431,6 +432,48 @@ OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=cola-dlm DATASETS=multidoc64 STAGE=select 
   --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
 ```
 
+### ELF-R (`multidoc64`, time-independent probes)
+
+ELF-R (ELF-REG; Li et al., 2026, arXiv:2609.29102) is the ELF architecture trained for reasoning
+(GSM8K) with a different prompt encoder: the frozen, causal **Qwen3-0.6B-Base**, its layer-20 state
+(1024-d), each token vector standardized over its features; tokenizer Qwen3-Embedding-0.6B
+(151,669 entries). Two official GSM8K checkpoints of ELF-B size (12 blocks, 768-d), same data:
+
+* `elf-r-b`: ELF-REG-B, trained with **REPA** (block 4 aligned to Qwen3-1.7B-Base through a
+  training-only projector) and **REG** (one extra row in the sequence carrying a 2048-d global
+  state, noised and denoised together with the text);
+* `elf-r-b-baseline`: the same ELF-B without REPA and REG, so the pair separates their effect from
+  the domain and the encoder.
+
+* **Trajectory** (`tokid/elfr.py`): upstream's full-span conditional sampler, from the official code
+  at a pinned commit (`.deps/elf-reg`, never modified): 1024 rows [prompt | pad], clean prompt rows,
+  the rest (and the REG row) 2·N(0,1) noise; 64 logit-normal steps plus the probe times, Euler ODE
+  with **CFG 1 and self-conditioning CFG 3** (the paper's GSM8K setting), then the decoder step;
+  EMA 0.9999 weights, fp32. The same 7 points as the other ELF runs (t0, t0.1 ... t0.9, decoder);
+  with CFG 1 every step is a single ELF pass. (The paper's headline sampler stops early, after 63
+  of 511 steps, when t ≈ 0.1, and decodes the predicted clean state; the full span is the repo's
+  own evaluator and reaches every point.) Tests check the final latent, REG state and decoded ids
+  against upstream's `_generate_samples_single_batch` + `_dlm_decode_batch` exactly; on the real
+  checkpoint the GSM8K example "Natalia sold clips..." is answered correctly (72).
+* **Data:** the same 3,098 `multidoc64` documents and splits, re-tokenized with Qwen3: the first
+  64 tokens, no special token (ELF-R's prompts have none), every token a query. x_i = Qwen3's
+  input embedding (1024-d); the vocabulary-wide candidates are its 151,669 tokenizer rows.
+* **float16:** the residual stream reaches |h| ≈ 5·10^3 (REPA+REG) and 9·10^3 (baseline) on
+  multidoc64 prompts, below float16's 65,504: stored as it is (an overflow would stop the extraction).
+* **Needs transformers ≥ 4.51** (Qwen3); the cluster's 4.57 is fine. `tests/test_elfr.py` is
+  skipped on older versions.
+
+```bash
+#    once, on a compute node with internet (adds the ELF-REG code and both checkpoints, ~7.7 GB):
+srun --mem=24G --cpus-per-task=8 --gres=gpu:1 --time=01:00:00 bash slurm/setup.sh
+#    extraction (0=elf-r-b, 1=elf-r-b-baseline; all 7 points each), then the share-time selections:
+jid=$(MODELS=elf-r-extract DATASETS=multidoc64 STAGE=extract sbatch --parsable --array=0-1 \
+  --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch)
+OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-r DATASETS=multidoc64 STAGE=select \
+  sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0-1 \
+  --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
+```
+
 Implementation notes:
 * The G layers of a model are trained together as G independent probes: parameters have a
   leading layer dimension, the loss is the sum of per-layer losses, and early stopping and
@@ -613,6 +656,7 @@ tokid/data.py         GLUE dev sets and text formatting
 tokid/models.py       T5 / ELF-B hidden-state extractors (+ BERT-small prompt encoder)
 tokid/diffuseq.py     DiffuSeq source rows on its sampling trajectory
 tokid/cola.py         Cola DLM: Text VAE encoder and DiT states of the clean prompt prefix
+tokid/elfr.py         ELF-R (ELF-REG): prompt rows on its GSM8K sampling trajectory (Qwen3 encoder)
 tokid/extract.py      CLI: features
 tokid/selection.py    CLI: model selection of g_l with a locked test set (multidoc)
 tokid/splits.py       sentence-level 70/15/15 folds

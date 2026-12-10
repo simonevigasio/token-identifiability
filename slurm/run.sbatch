@@ -60,7 +60,14 @@
 #     OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=multidoc64-shared DATASETS=multidoc64 STAGE=select \
 #       sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0-3 \
 #       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
-#   and, when they have finished, the figures (with the comparison of the four models,
+#   ELF-R (tokid.elfr), the same documents re-tokenized with Qwen3, its two GSM8K checkpoints:
+#   0=elf-r-b (REPA + REG), 1=elf-r-b-baseline (neither); extraction, then share-time selections:
+#     jid=$(MODELS=elf-r-extract DATASETS=multidoc64 STAGE=extract sbatch --parsable --array=0-1 \
+#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch)
+#     OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=elf-r DATASETS=multidoc64 STAGE=select \
+#       sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0-1 \
+#       --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
+#   and, when they have finished, the figures (with the comparison of the multidoc64 models,
 #   figures/compare_share-time_multidoc64[_vocab]/):
 #     srun --mem=8G --cpus-per-task=2 --time=00:30:00 bash slurm/plots.sh
 #
