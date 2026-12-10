@@ -178,14 +178,16 @@ def _same_prompts(a, b):
     return a["domains"] == b["domains"] and all(torch.equal(a[k], b[k]) for k in keys)
 
 
-def load_cells(paths, device, reserve_gb: float = 6.0):
+def load_cells(paths, device, reserve_gb: float = 6.0, shard_reserve_gb: float = 1.5):
     """Several multidoc feature files of the same prompts and queries (e.g. the 7 points
     of the ELF trajectory) -> the features of the first, with ``hidden`` a CellStore of
     all V*L cells (cell = variant * L + layer) and ``variant_meta`` the V metas.
 
     On CUDA the cells fill the other visible GPUs first and the main GPU, where the
     probes train, only with what is left, keeping ``reserve_gb`` free there (training
-    peaks at a few GiB, e.g. the standardization pass). Cells are loaded one at a time:
+    peaks at a few GiB, e.g. the standardization pass), and ``shard_reserve_gb`` free on the
+    other GPUs (gathering a block of states makes a temporary copy there, up to ~0.3 GiB for
+    the standardization pass of a share-time probe). Cells are loaded one at a time:
     RAM never holds more than one (Q, d) array."""
     device = torch.device(device)
     feats = [torch.load(p, map_location="cpu", weights_only=False) for p in paths]
@@ -205,7 +207,7 @@ def load_cells(paths, device, reserve_gb: float = 6.0):
         caps = []
         for dv in devices:
             free, _ = torch.cuda.mem_get_info(dv)
-            keep = (reserve_gb if dv == main else 0.5) * 2**30
+            keep = (reserve_gb if dv == main else shard_reserve_gb) * 2**30
             caps.append(max(0, int((free - keep) // cell_bytes)))
         if sum(caps) < C:
             raise SystemExit(f"the hidden states need {C * cell_bytes / 2**30:.1f} GiB ({C} cells); the "
@@ -949,6 +951,9 @@ def main(argv=None):
     p.add_argument("--reserve-gb", type=float, default=6.0,
                    help="GPU memory kept free for training on the main GPU; the hidden states fill the other "
                         "visible GPUs first and the main GPU only with what is left.")
+    p.add_argument("--shard-reserve-gb", type=float, default=1.5,
+                   help="GPU memory kept free on the other GPUs that hold hidden states (temporary copies when "
+                        "gathering them). Only where the states are placed: results do not depend on it.")
     p.add_argument("--objective", choices=OBJECTIVES, default="prompt",
                    help="prompt: the paper's task (candidates = the prompt's distinct tokens) for early stopping, "
                         "halving and CV selection, and contrastive loss over those tokens; vocab: the whole "
@@ -984,7 +989,7 @@ def main(argv=None):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     torch.manual_seed(args.seed)
-    feats = load_cells(args.features, device, args.reserve_gb)
+    feats = load_cells(args.features, device, args.reserve_gb, args.shard_reserve_gb)
     metas = feats["variant_meta"]
     meta = dict(feats["meta"])
     V, L = len(metas), feats["hidden"].shape[0] // len(metas)
@@ -1015,7 +1020,7 @@ def main(argv=None):
           flush=True)
     # Settings of a single-file per-layer run are unchanged, so its old checkpoints still resume.
     settings = {k: v for k, v in vars(args).items() if k not in ("device", "out", "overwrite", "tag", "reserve_gb",
-                                                                  "unit_save_min", "retest")}
+                                                                  "shard_reserve_gb", "unit_save_min", "retest")}
     settings["features"] = [str(f) for f in args.features] if multi else str(args.features[0])
     if not multi:
         settings.pop("share")
