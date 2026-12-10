@@ -19,6 +19,7 @@ dependencies = [
     "PyYAML>=6",
     "zstandard>=0.22",
     "gdown>=5",
+    "rotary-embedding-torch>=0.8.6,<1",
 ]
 
 [project.optional-dependencies]

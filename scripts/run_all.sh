@@ -27,6 +27,11 @@
 #                              untrained ELF-B (De-En shape), ELF-B De-En and ELF-B De-En with a
 #                              BERT-small encoder; see scripts/models.sh. Then
 #                              STAGE=compare: one figure comparing the four, figures/compare_share-time_multidoc64)
+#   MODELS=cola-dlm-dit STAGE=extract bash scripts/run_all.sh multidoc64, then
+#   MODELS=cola-dlm STAGE=select bash scripts/run_all.sh multidoc64
+#                             (Cola DLM, same documents re-tokenized with OLMo: per-layer probes of
+#                              the Text VAE encoder (cola-dlm-vae) and of the DiT (cola-dlm-dit) on the
+#                              clean prompt prefix; one extraction writes both)
 #   MODELS="elf-xsum-shared" bash scripts/run_all.sh multidoc
 #                             (probes shared across the 7 XSum trajectory points or the
 #                              layers: time- and layer-independent; needs the multidoc
@@ -114,6 +119,7 @@ run_multidoc() {  # model dataset: extraction (all trajectory points at once) an
     last=$(trajectory_points "${model%%_*}"); last=${last##* }
     done=features/${model%%_*}_${last}_${ds}.pt
   fi
+  [[ $model == cola-dlm* ]] && done=features/cola-dlm-dit_${ds}.pt   # written last of the two
   if [ "$STAGE" = retest ]; then
     if [ ! -f "$res/selection.json" ]; then echo "missing $res/selection.json: nothing to re-test"; exit 1; fi
     $PY -m tokid.selection --features "$feats" --device "$DEVICE" --out "$res/selection.json" --retest $SEL_EXTRA
@@ -133,11 +139,12 @@ run_multidoc() {  # model dataset: extraction (all trajectory points at once) an
                      --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
       elf-b-deen*) $PY -m tokid.extract --model elf --elf-weights deen --dataset "$ds" --device "$DEVICE" \
                      ${cache[@]+"${cache[@]}"} ;;
+      cola-dlm*)   $PY -m tokid.extract --model cola --dataset "$ds" --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
       diffuseq-qqp*) $PY -m tokid.extract --model diffuseq --diffuseq-weights qqp --dataset "$ds" \
                      --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
       t5-*)        $PY -m tokid.extract --model t5 --t5-name "google-t5/$model" --dataset "$ds" \
                      --device "$DEVICE" ${cache[@]+"${cache[@]}"} ;;
-      *) echo "$ds runs t5-* and the trajectory models (elf-b-xsum*, elf-b-deen*, diffuseq-qqp), not $model"
+      *) echo "$ds runs t5-*, the trajectory models (elf-b-xsum*, elf-b-deen*, diffuseq-qqp) and cola-dlm-*, not $model"
          exit 1 ;;
     esac
   fi

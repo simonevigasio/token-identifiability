@@ -21,6 +21,7 @@ Example:
     python -m tokid.extract --model elf --elf-weights deen-random --dataset multidoc64 # untrained, De-En shape
     python -m tokid.extract --model elf --elf-weights deen-bert --dataset multidoc64   # BERT-small encoder
     python -m tokid.extract --model diffuseq --dataset multidoc64                      # all 7 diffuseq-qqp_* points
+    python -m tokid.extract --model cola --dataset multidoc64                          # cola-dlm-vae, cola-dlm-dit
 """
 
 import argparse
@@ -138,7 +139,8 @@ def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_e
     ``batch_size`` > 1, run_batch(list of ids, list of indices) -> a list of those (the
     result must not depend on the batch, e.g. DiffuSeq's per-prompt noise). ``hidden_scale``: the
     states are stored divided by it (a power of two, so float16 keeps its relative precision),
-    for models whose states exceed float16's range; recorded in the meta. For every label, the hidden states
+    for models whose states exceed float16's range (a number, or {label: number}); recorded in
+    the meta. For every label, the hidden states
     of the prompts' ``queries`` positions go to a float16 .npy file (written in place via
     memmap); the token arrays, the T5 embedding matrix and the meta go to the .pt file,
     which is written last, so its existence means the extraction is complete. Progress
@@ -163,6 +165,7 @@ def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_e
         if {k: v for k, v in saved.items() if k != "done"} == {k: v for k, v in state.items() if k != "done"}:
             state["done"] = saved["done"]
             print(f"[extract] resuming at prompt {state['done']}/{len(ids)}", flush=True)
+    scale_of = {l: float(hidden_scale.get(l, 1.0) if isinstance(hidden_scale, dict) else hidden_scale) for l in labels}
     mm = {}
     start = time.time()
     step = batch_size if run_batch is not None else 1
@@ -180,10 +183,10 @@ def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_e
                     shape = (h.shape[0], int(q_off[-1]), h.shape[-1])
                     mode = "r+" if state["done"] > 0 else "w+"
                     mm[l] = np.lib.format.open_memmap(partial[l], mode=mode, dtype=np.float16, shape=shape)
-                h16 = (h / hidden_scale).to(torch.float16)
+                h16 = (h / scale_of[l]).to(torch.float16)
                 if not bool(torch.isfinite(h16).all()):
                     raise OverflowError(f"prompt {k}, {l}: hidden states exceed the float16 range "
-                                        f"(max |h| {float(h.abs().max()):.0f}, hidden_scale {hidden_scale:g})")
+                                        f"(max |h| {float(h.abs().max()):.0f}, hidden_scale {scale_of[l]:g})")
                 mm[l][:, q_off[k]:q_off[k + 1]] = h16.cpu().numpy()
         if j % log_every == 0 or j == len(ids):
             for m in mm.values():
@@ -210,7 +213,7 @@ def extract_queries(run, labels, prompts, out_paths, embedding, base_meta, log_e
                  "domains": [p["domain"] for p in prompts], "doc_lengths": torch.tensor([p["length"] for p in prompts]),
                  "texts": [p["text"] for p in prompts],
                  "meta": {**base_meta(l), "hidden_file": npy[l].name, "hidden_shape": list(shape),
-                          "hidden_dtype": "float16", "hidden_scale": hidden_scale,
+                          "hidden_dtype": "float16", "hidden_scale": scale_of[l],
                           "num_sentences": len(ids), "num_tokens": int(offsets[-1]),
                           "num_queries": int(q_off[-1]), "min_len": int(lengths.min()), "max_len": int(lengths.max()),
                           "mean_len": float(lengths.float().mean()),
@@ -266,8 +269,8 @@ def main_multidoc(args, p):
         if args.variant is not None or any(getattr(args, k) != v for k, v in ELF_DEFAULTS.items() if k != "elf_weights"):
             p.error("multidoc with ELF writes all trajectory points (t = 0, 0.1 ... 0.9, decoder) in one run; "
                     "no --variant / --elf-* options")
-    if args.model == "diffuseq" and args.dataset != "multidoc64":
-        p.error("DiffuSeq takes sources of <= 64 tokens: --dataset multidoc64")
+    if args.model in ("diffuseq", "cola") and args.dataset != "multidoc64":
+        p.error(f"{args.model} runs on the multidoc64 documents: --dataset multidoc64")
     device = resolve_device(args.device)
     torch.set_grad_enabled(False)
     spec = MULTIDOC[args.dataset]
@@ -279,6 +282,13 @@ def main_multidoc(args, p):
 
         def run(ids, index):
             return {"t5": extractor(ids, index)}
+    elif args.model == "cola":
+        from tokid.cola import COLA_HEAD, load_cola
+
+        extractor, tokenizer, meta = load_cola(args.cola_source, device, args.cache_dir, args.local_files_only)
+        labels = extractor.all_points()                       # "vae", "dit"
+        tags = {l: f"{COLA_HEAD}-{l}" for l in labels}
+        run, embedding_of = extractor.run_points, extractor.vae.encoder.wte
     elif args.model == "diffuseq":
         from tokid.diffuseq import DIFFUSEQ_HEADS, load_diffuseq
 
@@ -332,18 +342,23 @@ def main_multidoc(args, p):
                           "t": 1.0 - extractor.step_of(label) / extractor.T}
         if calibration is not None:
             m["calibration"] = calibration
+        if args.model == "cola":
+            m.update(part=label, num_layers=meta["parts"][label]["layers"], d_model=meta["parts"][label]["d_model"],
+                     model=f"Cola DLM ({'VAE encoder' if label == 'vae' else 'DiT'})")
         return m
 
     # ELF-B De-En's residual stream reaches ~1e4-1e5: stored / 2^k (the same k for every point and
     # layer of a model, so a shared probe sees one fixed rescaling of all its cells)
     scale = ELF_WEIGHTS[args.elf_weights].get("hidden_scale", 1.0) if args.model == "elf" else 1.0
+    if args.model == "cola":
+        scale = {"dit": 16.0}   # Cola DLM's DiT reaches |h| ~ 8e4 (above float16's 65504); VAE ~ 30
     extract_queries(run, labels, prompts, out_paths, embedding, base_meta, run_batch=run_batch,
                     batch_size=args.batch_size, hidden_scale=scale)
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model", choices=["t5", "elf", "diffuseq"], required=True)
+    p.add_argument("--model", choices=["t5", "elf", "diffuseq", "cola"], required=True)
     p.add_argument("--dataset", choices=DATASET_NAMES, default="mrpc")
     p.add_argument("--max-examples", type=int, default=None,
                    help="Default: all (MRPC, CoLA) / first 500 (MNLI), as in the paper; "
@@ -374,6 +389,7 @@ def main(argv=None):
     p.add_argument("--diffuseq-source", type=Path, default=None, help="DiffuSeq code (default .deps/diffuseq).")
     p.add_argument("--diffuseq-checkpoints", type=Path, default=None,
                    help="Folder of the downloaded checkpoints (default .deps/diffuseq-checkpoints).")
+    p.add_argument("--cola-source", type=Path, default=None, help="Cola DLM code (default .deps/cola-dlm).")
     p.add_argument("--batch-size", type=int, default=50,
                    help="DiffuSeq: prompts sampled together (upstream decoding uses 50); the states do not "
                         "depend on it. Other models: one prompt at a time.")
@@ -393,6 +409,12 @@ def main(argv=None):
         args.diffuseq_checkpoints = args.diffuseq_checkpoints or DEFAULT_DIFFUSEQ_CHECKPOINTS
         if args.dataset not in MULTIDOC:
             p.error("DiffuSeq runs on --dataset multidoc64")
+    if args.model == "cola":
+        from tokid.cola import DEFAULT_COLA_SOURCE
+
+        args.cola_source = args.cola_source or DEFAULT_COLA_SOURCE
+        if args.dataset not in MULTIDOC:
+            p.error("Cola DLM runs on --dataset multidoc64")
     if args.dataset in MULTIDOC:
         return main_multidoc(args, p)
     if args.variant is not None:

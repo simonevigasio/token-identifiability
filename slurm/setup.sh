@@ -26,17 +26,19 @@ if [ ! -x "$VENV/bin/python" ]; then
 fi
 # Do NOT reinstall torch: the container's build matches the cluster's CUDA driver.
 in_container python -m pip install "transformers>=4.45,<5" "huggingface-hub>=0.25,<1" "datasets>=2.19" \
-  "sentencepiece>=0.2" "einops>=0.7" matplotlib PyYAML pytest zstandard gdown
+  "sentencepiece>=0.2" "einops>=0.7" matplotlib PyYAML pytest zstandard gdown "rotary-embedding-torch>=0.8.6,<1"
 
 if [ ! -d .deps/elf-pytorch ]; then
   in_container python scripts/prepare_elf.py || python3 scripts/prepare_elf.py
 fi
 # DiffuSeq code (pinned) + QQP checkpoint from Google Drive (gdown, SHA-256 checked); idempotent
 in_container python scripts/prepare_diffuseq.py
+# Cola DLM code (pinned); its checkpoint (~9 GB) is downloaded by tokid.prefetch below
+in_container python scripts/prepare_cola.py
 
 # shellcheck disable=SC2086
 in_container python -m tokid.prefetch --models t5-small t5-base elf-b elf-b-de-en elf-b-xsum elf-b-deen-bert \
-  diffuseq-qqp --datasets $DATASETS
+  diffuseq-qqp cola-dlm --datasets $DATASETS
 in_container python -m pytest -q
 in_container python -c "import torch, transformers; print('torch', torch.__version__, '| transformers', \
 transformers.__version__, '| CUDA available:', torch.cuda.is_available(), \

@@ -221,8 +221,44 @@ def load_bert_tokenizer(cache_dir=None):
     return AutoTokenizer.from_pretrained(BERT_TOKENIZER[0], revision=BERT_TOKENIZER[1], cache_dir=cache_dir)
 
 
+COLA_DLM = ("ByteDance-Seed/Cola-DLM", "c1eafdd9cfd8064aeb917d569ef70a075b353eed")
+COLA_BLOCK = 16   # Cola DLM's DiT block_size (cola_dit/config.json)
+
+
+class OlmoTokenizer:
+    """Cola DLM's tokenizer (OLMo 2 BPE, 100,278 entries; ``tokenizer.json`` of the pinned
+    checkpoint) behind the small part of the HF tokenizer interface used here. It adds no
+    special tokens, as Cola DLM's inference encodes prompts (``tokenizer.encode(text).ids``)."""
+
+    kind = "olmo"
+    eos_token_id, pad_token_id = 100257, 100277      # <|endoftext|>, <|pad|> (model card)
+
+    def __init__(self, path):
+        from tokenizers import Tokenizer
+
+        self.tok = Tokenizer.from_file(str(path))
+
+    def __call__(self, text, add_special_tokens=False, verbose=False):
+        return {"input_ids": self.tok.encode(text, add_special_tokens=False).ids}
+
+    def decode(self, ids):
+        return self.tok.decode([int(i) for i in ids], skip_special_tokens=False)
+
+    def __len__(self):
+        return self.tok.get_vocab_size()
+
+
+def load_olmo_tokenizer(cache_dir=None, local_files_only=False):
+    from huggingface_hub import hf_hub_download
+
+    return OlmoTokenizer(hf_hub_download(COLA_DLM[0], "tokenizer.json", revision=COLA_DLM[1], cache_dir=cache_dir,
+                                         local_files_only=local_files_only))
+
+
 def tokenizer_kind(tokenizer) -> str:
-    """"bert" for a WordPiece tokenizer with [CLS]/[SEP], else "t5"."""
+    """"olmo" (Cola DLM), "bert" (WordPiece with [CLS]/[SEP]) or "t5"."""
+    if getattr(tokenizer, "kind", None) == "olmo":
+        return "olmo"
     return "bert" if getattr(tokenizer, "cls_token_id", None) is not None else "t5"
 
 
@@ -233,14 +269,17 @@ def load_multidoc(name: str = "multidoc", tokenizer=None, cache_dir: str | None 
     The documents are chosen with the T5 tokenizer (and, if ``spec.tokenizers`` lists it,
     must also have enough BERT tokens), so they do not depend on ``tokenizer``. The ids are
     those of ``tokenizer``: T5 = first L - 1 tokens + </s>; BERT = [CLS] + first L - 2
-    tokens + [SEP] (spec must list "bert"). Queries are text positions, never a special token."""
+    tokens + [SEP] (spec must list "bert"); OLMo (Cola DLM) = the first L tokens, no special
+    token (spec must list "bert": the same documents, which never choose them; a document
+    with fewer OLMo tokens keeps as many as fit in whole blocks of COLA_BLOCK = 16, so that the
+    whole prompt is Cola DLM's clean prefix: 56 of the 3098 multidoc64 prompts are 48 tokens long). Queries are text positions, never a special token."""
     import numpy as np
     from huggingface_hub import snapshot_download
 
     spec = spec or MULTIDOC[name]
     t5 = load_t5_tokenizer(cache_dir) if tokenizer is None or tokenizer_kind(tokenizer) != "t5" else tokenizer
     kind = "t5" if tokenizer is None else tokenizer_kind(tokenizer)
-    if kind not in spec.tokenizers:
+    if kind not in spec.tokenizers and not (kind == "olmo" and "bert" in spec.tokenizers):
         raise ValueError(f"{name}: documents are not chosen for the {kind} tokenizer (spec.tokenizers = "
                          f"{spec.tokenizers})")
     bert = None
@@ -267,8 +306,11 @@ def load_multidoc(name: str = "multidoc", tokenizer=None, cache_dir: str | None 
             need[source][L] -= 1
             if kind == "t5":
                 out = [int(i) for i in ids[:L - 1]] + [eos]
-            else:
+            elif kind == "bert":
                 out = [bert.cls_token_id] + [int(i) for i in b[:L - 2]] + [bert.sep_token_id]
+            else:  # olmo: the same document, its first L tokens, cut to a multiple of Cola DLM's block
+                o = tokenizer(text[:6 * max_len])["input_ids"][:L]
+                out = [int(i) for i in o[:len(o) // COLA_BLOCK * COLA_BLOCK]]
             found[source].append({"ids": out, "domain": source, "length": L})
         return sum(need[source].values()) == 0
 
@@ -294,8 +336,9 @@ def load_multidoc(name: str = "multidoc", tokenizer=None, cache_dir: str | None 
         raise ValueError(f"too few documents for {short} (need >= {spec.min_docs})")
     prompts = [p for s in spec.sources for p in found[s]]
     first = 1 if kind == "bert" else 0           # [CLS] is never a query
+    last = 0 if kind == "olmo" else 1            # nor the final </s> / [SEP] (OLMo prompts have none)
     for i, p in enumerate(prompts):
-        n_cand = len(p["ids"]) - 1 - first       # never the final </s> / [SEP]
+        n_cand = len(p["ids"]) - last - first
         k = min(spec.queries_per_doc, n_cand)
         p["queries"] = sorted(first + int(q) for q in np.random.default_rng([spec.seed, 1_000_003, i]).choice(
             n_cand, k, replace=False))

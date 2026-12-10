@@ -13,6 +13,7 @@ Section 4 and Appendix B, with BERT replaced by:
 | `elf-b-xsum` | ELF-B (XSum summarization, `embedded-language-flows/ELF-B-xsum-torch`) | 12 | 768 | prompt rows on the real sampling trajectory |
 | `elf-b-deen` | ELF-B De-En on its own sampling trajectory (`multidoc64`) | 12 | 768 | prompt rows; also `-random` (untrained) and `-bert` (BERT-small encoder) |
 | `diffuseq-qqp` | DiffuSeq (Gong et al., ICLR 2023), official QQP checkpoint | 12 | 768 | source rows on the real sampling trajectory (`multidoc64`) |
+| `cola-dlm-vae` / `cola-dlm-dit` | Cola DLM (`ByteDance-Seed/Cola-DLM`): Text VAE encoder / block-causal DiT | 4 / 24 | 1536 / 2048 | clean prompt prefix (`multidoc64`, OLMo tokenizer) |
 
 ## Method (as in the paper)
 
@@ -389,6 +390,47 @@ training, on its T5 encoder, or on ELF at all:
   `elf-b-xsum_share-time` (the same number of queries, 13 layers x 7 points of 768-d states,
   ~26 GiB float16, hence 2 GPUs).
 
+### Cola DLM (`multidoc64`, one probe per layer)
+
+Cola DLM (Guo et al., 2026, arXiv:2605.06548) is a Text VAE plus a DiT prior. The VAE encoder
+(OLMo 2 tokenizer, 100,278 tokens; 4 causal blocks, 1536-d) maps every token to a 16-d latent;
+the DiT (24 blocks, 2048-d) generates new latents in blocks of 16 by flow matching, with
+block-causal attention. At inference the prompt latents go through the DiT **once**, clean
+(timestep 0), to fill the KV cache; later calls process only the block being generated, and
+the prompt rows never attend to it. So the prompt rows have **no trajectory**, and the
+time-independent probe does not apply: the experiment is the per-layer selection
+(`--share none`, as the per-point ELF runs) on that single prefix pass.
+
+* **Two runs** from one extraction (`tokid/cola.py`): `cola-dlm-vae` (5 layers: the input of
+  encoder block 1, i.e. embedding + a linear patch projection, and the 4 encoder blocks) and
+  `cola-dlm-dit` (25 layers: the input of DiT block 1, which is a linear map of the 16-d latent,
+  so this layer *is* the latent up to an affine map, and the 24 DiT blocks). x_i = the VAE's
+  input embedding (1536-d); its 100,279 rows are the vocabulary-wide candidates.
+* **Faithful to upstream** (official code at a pinned commit in `.deps/cola-dlm`, checkpoint
+  pinned on the Hub): posterior mode as the latent, bf16 autocast on CUDA, the DiT prefix pass
+  at timestep 0. Checked on the real checkpoint: the states equal those of upstream's KV-cache
+  prefetch exactly, and the VAE decodes the 16-d latents back to the prompt (100% of tokens).
+* **Data:** the same 3,098 `multidoc64` documents and splits as the four models above,
+  re-tokenized with OLMo: the first 64 tokens, no special token, every token a query (197k).
+  A prompt must be whole blocks of 16 to be entirely in the clean prefix, so the 56 documents
+  with fewer than 64 OLMo tokens keep 48.
+* **float16:** the DiT's states reach |h| ≈ 8·10^4, so `cola-dlm-dit` is stored divided by 16
+  (`hidden_scale`); the VAE's (|h| ≈ 30) are stored as they are.
+* **Cost:** extraction is one forward pass per prompt (minutes on one GPU; the checkpoint is ~9 GB
+  in fp32). Selection: `cola-dlm-dit` holds ~20 GB of states (2 GPUs on A10 nodes), `cola-dlm-vae`
+  ~3 GB.
+
+```bash
+#    once, on a compute node with internet (adds the Cola DLM code, checkpoint and rotary-embedding-torch):
+srun --mem=24G --cpus-per-task=8 --gres=gpu:1 --time=01:00:00 bash slurm/setup.sh
+#    extraction (both runs at once), then the two selections (0=cola-dlm-vae, 1=cola-dlm-dit):
+jid=$(MODELS=cola-dlm-dit DATASETS=multidoc64 STAGE=extract sbatch --parsable --array=0 \
+  --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch)
+OBJECTIVE=vocab MAX_RESTARTS=5 MODELS=cola-dlm DATASETS=multidoc64 STAGE=select \
+  sbatch --dependency=afterok:$jid -p prioritized --time=6-00:00:00 --gres=gpu:2 --mem=48G --array=0-1 \
+  --exclude=nv-ai-02,nv-ai-03,a256-t4-01,a256-t4-02,a256-t4-03,a256-t4-04 slurm/run.sbatch
+```
+
 Implementation notes:
 * The G layers of a model are trained together as G independent probes: parameters have a
   leading layer dimension, the loss is the sum of per-layer losses, and early stopping and
@@ -570,6 +612,7 @@ python -m tokid.plots --pipeline results/t5-small_mrpc results/elf-b_mrpc --out 
 tokid/data.py         GLUE dev sets and text formatting
 tokid/models.py       T5 / ELF-B hidden-state extractors (+ BERT-small prompt encoder)
 tokid/diffuseq.py     DiffuSeq source rows on its sampling trajectory
+tokid/cola.py         Cola DLM: Text VAE encoder and DiT states of the clean prompt prefix
 tokid/extract.py      CLI: features
 tokid/selection.py    CLI: model selection of g_l with a locked test set (multidoc)
 tokid/splits.py       sentence-level 70/15/15 folds
@@ -578,6 +621,6 @@ tokid/identify.py     within-sentence nearest-neighbour identification
 tokid/experiments.py  CLI: identity / hidden2hidden / neighbours
 tokid/plots.py        CLI: figures + summary tables
 tokid/prefetch.py     CLI: download all models/datasets once
-scripts/prepare_elf.py, scripts/prepare_diffuseq.py, scripts/run_all.sh, scripts/models.sh (ELF variants)
+scripts/prepare_elf.py, scripts/prepare_diffuseq.py, scripts/prepare_cola.py, scripts/run_all.sh, scripts/models.sh (ELF variants)
 slurm/common.sh, slurm/setup.sh, slurm/run.sbatch   AAU AI-LAB / AI Cloud
 ```

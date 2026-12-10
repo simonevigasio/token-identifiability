@@ -58,9 +58,9 @@ def title_of(res):
 
 
 def trivial_layer0(res):
-    """hidden[0] equals the target for T5 (token embeddings) and for target='input'. For ELF
-    and DiffuSeq, hidden[0] is the input of block 1, a real data point."""
-    return res.get("target") == "input" or not res["meta"]["model"].startswith(("ELF", "DiffuSeq"))
+    """hidden[0] equals the target for T5 (token embeddings) and for target='input'. For ELF,
+    DiffuSeq and Cola DLM, hidden[0] is the input of block 1, a real data point."""
+    return res.get("target") == "input" or not res["meta"]["model"].startswith(("ELF", "DiffuSeq", "Cola"))
 
 
 def layer_axis(res):

@@ -258,3 +258,85 @@ def test_diffuseq_extraction_cli(tiny_diffuseq, tmp_path, monkeypatch):
         f = torch.load(tmp_path / f"diffuseq-qqp_{p}_multidoc64.pt", weights_only=False)
         assert f["meta"]["point"]["label"] == p and f["meta"]["hidden_shape"] == [4, 15, 32]
         torch.testing.assert_close(f["embedding"], model.word_embedding.weight.detach())
+
+
+# ------------------------------------------------------------------- Cola DLM
+
+from tokid.cola import DEFAULT_COLA_SOURCE  # noqa: E402
+
+cola_available = (DEFAULT_COLA_SOURCE / "cola_dlm/modeling_cola_dit.py").is_file()
+
+
+@pytest.fixture(scope="module")
+def tiny_cola():
+    if not cola_available:
+        pytest.skip("Cola DLM source not prepared (python scripts/prepare_cola.py)")
+    from tokid.cola import ColaExtractor, import_cola
+
+    cola = import_cola(DEFAULT_COLA_SOURCE)
+    torch.manual_seed(0)
+    dit = cola.ColaDiTModel(cola.ColaDiTConfig(block_size=16, emb_dim=16, expand_ratio=2, head_dim=8, heads=2,
+                                               num_layers=3, patch_size=1, rope_dim=6, txt_dim=16,
+                                               txt_in_channels=4, txt_out_channels=4)).eval()
+    vae = cola.ColaTextVAEModel(cola.ColaTextVAEConfig(dim=16, ffn_dim=32, num_heads=2, encoder_num_blocks=2,
+                                                       decoder_num_blocks=1, latent_dim=4, vocab_size=50,
+                                                       block_size=1, block_causal=True, patch_size=1)).eval()
+    return ColaExtractor(vae, dit)
+
+
+def test_cola_prefix_pass_matches_upstream_kv_cache_prefetch(tiny_cola):
+    ext = tiny_cola
+    ids = torch.randint(0, 50, (32,), generator=torch.Generator().manual_seed(1))
+    out = ext.run_points(ids)
+    assert len(out["vae"]["hidden"]) == 3 and len(out["dit"]["hidden"]) == 4
+    assert out["dit"]["hidden"][0].shape == (32, 16)
+    torch.testing.assert_close(out["vae"]["tokens"], ext.vae.encoder.wte(ids))
+    # upstream generate_task_repaint_inference step 4: KV cache on, update_kv + use_kv_cache
+    shape = torch.tensor([[32]])
+    lat = ext.vae.encode([ids]).latents_list[0]
+    torch.testing.assert_close(lat, ext.last_latent)
+    for b in ext.dit.blocks:
+        b.set_kv_cache(True)
+    cap = {}
+    h = ext.dit.blocks[-1].register_forward_hook(lambda m, a, o: cap.__setitem__("x", o.clone()))
+    try:
+        with torch.no_grad():
+            ext.dit(txt=lat, txt_shape=shape, txt_q_shape=shape, timestep=torch.zeros(32), update_kv=True,
+                    use_kv_cache=True)
+    finally:
+        h.remove()
+        for b in ext.dit.blocks:
+            b.set_kv_cache(False)
+    torch.testing.assert_close(cap["x"], out["dit"]["hidden"][-1])
+    # the input of DiT block 1 is linear in the latent
+    torch.testing.assert_close(out["dit"]["hidden"][0], ext.dit.txt_in.proj(lat))
+    with pytest.raises(ValueError):
+        ext.run_points(ids[:20])                     # not whole blocks of 16
+
+
+def test_cola_extraction_cli(tiny_cola, tmp_path, monkeypatch):
+    import tokid.cola as cola_mod
+    import tokid.extract as extract
+
+    class Tok:
+        kind, eos_token_id, pad_token_id = "olmo", 49, 48
+
+    meta = {"model": "Cola DLM", "parts": {"vae": dict(layers=2, d_model=16), "dit": dict(layers=3, d_model=16)}}
+    monkeypatch.setattr(cola_mod, "load_cola", lambda *a, **k: (tiny_cola, Tok(), meta))
+    g = torch.Generator().manual_seed(0)
+    prompts = [{"ids": torch.randint(0, 48, (16 * (1 + k % 2),), generator=g).tolist(), "domain": "ab"[k % 2],
+                "length": 64, "queries": list(range(16 * (1 + k % 2))), "text": "x"} for k in range(5)]
+    monkeypatch.setattr(extract, "load_multidoc", lambda *a, **k: prompts)
+    try:
+        extract.main(["--model", "cola", "--dataset", "multidoc64", "--device", "cpu", "--out-dir", str(tmp_path),
+                      "--cola-source", str(DEFAULT_COLA_SOURCE)])
+    finally:
+        torch.set_grad_enabled(True)
+    vae = torch.load(tmp_path / "cola-dlm-vae_multidoc64.pt", weights_only=False)
+    dit = torch.load(tmp_path / "cola-dlm-dit_multidoc64.pt", weights_only=False)
+    assert vae["meta"]["hidden_shape"] == [3, 112, 16] and dit["meta"]["hidden_shape"] == [4, 112, 16]
+    assert vae["meta"]["hidden_scale"] == 1.0 and dit["meta"]["hidden_scale"] == 16.0
+    assert dit["meta"]["model"] == "Cola DLM (DiT)" and vae["meta"]["model"] == "Cola DLM (VAE encoder)"
+    h = np.load(tmp_path / "cola-dlm-dit_multidoc64.hidden.npy")
+    ref = tiny_cola.run_points(torch.tensor(prompts[0]["ids"]))["dit"]["hidden"][2]
+    np.testing.assert_allclose(h[2, :16], (ref / 16).half().numpy())

@@ -47,6 +47,12 @@ MULTIDOC64_HEADS="diffuseq-qqp elf-b-deen-random elf-b-deen elf-b-deen-bert"
 ELF_POINTS="t0 t0.1 t0.3 t0.5 t0.7 t0.9 decoder"
 DIFFUSEQ_POINTS="t0 t0.1 t0.3 t0.5 t0.7 t0.9 t1"
 
+# "cola-dlm": Cola DLM on the multidoc64 documents (OLMo tokenizer), one probe per layer, on its
+# clean prompt prefix (no trajectory: the prompt rows are computed once). Two runs: the Text VAE
+# encoder (cola-dlm-vae, 5 layers, 1536-d) and the DiT (cola-dlm-dit, 25 layers, 2048-d). One
+# extraction writes both (MODELS=cola-dlm-dit STAGE=extract).
+COLA_DLM_RUNS="cola-dlm-vae cola-dlm-dit"
+
 # trajectory_points head -> the 7 point labels of a trajectory model, in time order
 trajectory_points() {
   case $1 in
@@ -56,7 +62,7 @@ trajectory_points() {
 }
 
 # expand_models "list" -> the list with the keywords elf-inference / elf-de-en-inference /
-# elf-xsum-inference / elf-xsum-shared / multidoc64-extract / multidoc64-shared replaced
+# elf-xsum-inference / elf-xsum-shared / multidoc64-extract / multidoc64-shared / cola-dlm replaced
 expand_models() {
   local out=() m
   for m in $1; do
@@ -71,6 +77,9 @@ expand_models() {
       out+=("${extra[@]}")
     elif [ "$m" = elf-xsum-shared ]; then
       read -r -a extra <<< "$ELF_XSUM_SHARED"
+      out+=("${extra[@]}")
+    elif [ "$m" = cola-dlm ]; then
+      read -r -a extra <<< "$COLA_DLM_RUNS"
       out+=("${extra[@]}")
     elif [ "$m" = multidoc64-extract ] || [ "$m" = multidoc64-shared ]; then
       local h sfx=_t0
