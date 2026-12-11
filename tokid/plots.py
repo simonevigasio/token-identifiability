@@ -659,8 +659,8 @@ def selection_summary(name, res, other=None):
              f"{len(res['finalists'])} finalists, {res['args']['cv_folds']}-fold CV on dev; refit with "
              f"{res['args']['seeds']} seeds. Test rate [95% bootstrap CI over prompts]; column = layer. "
              "Candidates: the distinct tokens of the same prompt (as in the paper); rows marked \"whole "
-             "vocabulary\" use every row of the T5 embedding matrix instead (top-k: the true token among the "
-             "k nearest).", "",
+             f"vocabulary\" use every row of the {embedding_name(res['meta'])} input embedding matrix instead "
+             "(top-k: the true token among the k nearest).", "",
              OBJECTIVE_TEXT[objective_of(res)], "",
              "Selected configuration per layer (CV mean validation rate is optimistic, it was maximised):", "",
              "| layer | config | CV val rate |", "|---|---|---|"]
@@ -757,6 +757,20 @@ def summary(results, out, baselines=None, others=None, trained=None):
                 lines += ["Train-set rates (generalization, Fig. 7):", "",
                           table(res, tr, res["layers"], "train_mean"), ""]
     (out / "summary.md").write_text("\n".join(lines))
+
+
+def embedding_name(meta):
+    """Whose input embedding table holds the candidate tokens x_i of a run."""
+    m, tok = meta.get("model", ""), meta.get("tokenizer")
+    if m.startswith("Cola"):
+        return "Cola DLM VAE's (OLMo tokens)"
+    if m.startswith("ELF-R"):
+        return "Qwen3-0.6B-Base's"
+    if m.startswith("DiffuSeq"):
+        return "DiffuSeq's (128-d, BERT tokens)"
+    if tok == "bert":
+        return "BERT-small's"
+    return "T5's"
 
 
 def describe_model(meta):
